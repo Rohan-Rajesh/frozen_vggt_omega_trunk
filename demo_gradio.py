@@ -563,7 +563,7 @@ def main():
     demo.queue(max_size=20).launch(
         server_name=args.server_name,
         server_port=args.server_port,
-        share=args.share,
+        share=True,
         show_error=True,
     )
 
