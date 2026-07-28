@@ -5,3 +5,6 @@ Pillow
 einops
 safetensors
 opencv-python
+scipy<1.13
+pycocotools
+timm
