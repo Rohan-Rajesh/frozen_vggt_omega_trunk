@@ -12,15 +12,7 @@ from PIL import Image
 from torchvision import transforms as TF
 
 
-def load_and_preprocess_images(image_path_list, mode="balanced", image_resolution=512, patch_size=16):
-    """Load images for VGGT-Omega inference.
-
-    `balanced` keeps the total token count close to image_resolution**2.
-    `max_size` resizes the longest side to image_resolution.
-    Both modes first center-crop extreme aspect ratios into [0.5, 2.0].
-    """
-    if len(image_path_list) == 0:
-        raise ValueError("At least 1 image is required")
+def _validate_preprocess_args(mode, image_resolution, patch_size):
     if mode not in ["balanced", "max_size"]:
         raise ValueError("Mode must be either 'balanced' or 'max_size'")
     if image_resolution <= 0:
@@ -30,6 +22,33 @@ def load_and_preprocess_images(image_path_list, mode="balanced", image_resolutio
     if image_resolution % patch_size != 0:
         raise ValueError("image_resolution must be divisible by patch_size")
 
+
+def compute_target_shape(width, height, mode="balanced", image_resolution=512, patch_size=16):
+    """Compute the (target_h, target_w) that `load_and_preprocess_images` would
+    resize a `(width, height)` image to, without touching any pixel data.
+
+    Exposed so callers that already have decoded image/mask arrays (e.g. a
+    Dataset.__getitem__) can resize them identically to what this module does
+    internally, instead of round-tripping through file paths.
+    """
+    _validate_preprocess_args(mode, image_resolution, patch_size)
+    aspect_ratio = height / max(width, 1)
+    if mode == "balanced":
+        return _balanced_target_shape(aspect_ratio, image_resolution, patch_size)
+    return _max_size_target_shape(aspect_ratio, image_resolution, patch_size)
+
+
+def load_and_preprocess_images(image_path_list, mode="balanced", image_resolution=512, patch_size=16):
+    """Load images for VGGT-Omega inference.
+
+    `balanced` keeps the total token count close to image_resolution**2.
+    `max_size` resizes the longest side to image_resolution.
+    Both modes first center-crop extreme aspect ratios into [0.5, 2.0].
+    """
+    if len(image_path_list) == 0:
+        raise ValueError("At least 1 image is required")
+    _validate_preprocess_args(mode, image_resolution, patch_size)
+
     images = []
     shapes = set()
     to_tensor = TF.ToTensor()
@@ -37,12 +56,7 @@ def load_and_preprocess_images(image_path_list, mode="balanced", image_resolutio
     for image_path in image_path_list:
         image = _crop_to_supported_aspect_ratio(_load_rgb_image(image_path))
         width, height = image.size
-        aspect_ratio = height / max(width, 1)
-
-        if mode == "balanced":
-            target_h, target_w = _balanced_target_shape(aspect_ratio, image_resolution, patch_size)
-        else:
-            target_h, target_w = _max_size_target_shape(aspect_ratio, image_resolution, patch_size)
+        target_h, target_w = compute_target_shape(width, height, mode, image_resolution, patch_size)
 
         image = image.resize((target_w, target_h), Image.Resampling.BICUBIC)
         image = to_tensor(image)

@@ -1,0 +1,67 @@
+"""
+Inference-time postprocessing: QueryHead's per-query class/mask logits ->
+scored per-instance video detections, for eval (AP/IoU) or visualization.
+Not used during training -- VideoSetCriterion/ConsistentHungarianMatcher
+operate on the raw per-query logits directly.
+
+Mirrors standard Mask2Former/VidEoMT-style postprocessing: a query is kept
+as a detection if its argmax class isn't the no-object class; its score is
+that class's softmax probability, and its mask is sigmoid(mask_logits) >
+mask_threshold, applied per frame across the whole clip (a query's mask
+"track" is its mask in every frame, all-zero in frames it isn't confidently
+present -- this mirrors how VideoSetCriterion supervises masks over all T
+frames per matched query, see criterion.py).
+"""
+
+import torch
+
+
+def postprocess_query_predictions(
+    class_logits: torch.Tensor,
+    mask_logits: torch.Tensor,
+    mask_threshold: float = 0.5,
+) -> dict[str, torch.Tensor]:
+    """
+    Args:
+        class_logits: (T, num_queries, num_classes + 1) -- no-object is the
+            LAST class index (matches VideoSetCriterion's convention).
+        mask_logits: (T, num_queries, H, W).
+        mask_threshold: sigmoid probability threshold for a foreground pixel.
+
+    Returns:
+        dict with, for the KEPT queries only (those whose argmax class is
+        not no-object), ordered by descending score:
+          "scores": (num_kept,) float, softmax prob of the predicted class.
+          "labels": (num_kept,) int64, predicted class index (0-indexed,
+              excludes the no-object class).
+          "masks": (num_kept, T, H, W) bool, per-frame binary masks.
+    """
+    num_frames, num_queries, num_classes = class_logits.shape
+    no_object_class = num_classes - 1
+
+    # A query's class prediction is fixed for the whole clip in this
+    # architecture (one Hungarian match per track, broadcast across frames --
+    # see ConsistentHungarianMatcher/criterion.py), so use the mean logits
+    # across frames rather than picking an arbitrary single frame.
+    mean_class_logits = class_logits.mean(dim=0)  # (num_queries, num_classes)
+    probs = mean_class_logits.softmax(dim=-1)
+    scores, labels = probs.max(dim=-1)  # (num_queries,)
+
+    keep = labels != no_object_class
+    if not keep.any():
+        return {
+            "scores": scores.new_zeros((0,)),
+            "labels": labels.new_zeros((0,), dtype=torch.int64),
+            "masks": mask_logits.new_zeros((0, num_frames, *mask_logits.shape[-2:]), dtype=torch.bool),
+        }
+
+    kept_scores = scores[keep]
+    kept_labels = labels[keep]
+    kept_masks = (mask_logits[:, keep].sigmoid() > mask_threshold).permute(1, 0, 2, 3)  # (num_kept, T, H, W)
+
+    order = torch.argsort(kept_scores, descending=True)
+    return {
+        "scores": kept_scores[order],
+        "labels": kept_labels[order],
+        "masks": kept_masks[order],
+    }

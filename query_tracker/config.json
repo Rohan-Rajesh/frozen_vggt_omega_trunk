@@ -1,0 +1,60 @@
+{
+  "model": {
+    "patch_size": 16,
+    "embed_dim": 1024,
+    "query_dim": 1024,
+    "query_num_heads": 16,
+    "num_queries": 200,
+    "num_classes": 2,
+    "l2_depth": 4
+  },
+  "data": {
+    "num_frames": 5,
+    "image_resolution": 512,
+    "resize_mode": "balanced",
+    "num_workers": 4
+  },
+  "matcher": {
+    "cost_class": 1.0,
+    "cost_mask": 1.0,
+    "cost_dice": 1.0,
+    "num_points": 12544
+  },
+  "criterion": {
+    "num_classes": 1,
+    "loss_ce_weight": 1.0,
+    "loss_mask_weight": 1.0,
+    "loss_dice_weight": 1.0,
+    "eos_coef": 0.1,
+    "losses": ["labels", "masks"],
+    "num_points": 12544,
+    "oversample_ratio": 3.0,
+    "importance_sample_ratio": 0.75
+  },
+  "optim": {
+    "base_lr": 1e-4,
+    "weight_decay": 0.05,
+    "llrd": 0.6,
+    "warmup_steps_non_backbone": 500,
+    "warmup_steps_backbone": 1000,
+    "poly_power": 0.9,
+    "grad_clip_max_norm": 0.1
+  },
+  "train": {
+    "train_root_path": "",
+    "test_root_path": "",
+    "vggt_checkpoint_path": "",
+    "videomt_checkpoint_path": "",
+    "effective_batch_size": 8,
+    "max_iters": 60000,
+    "log_every": 20,
+    "checkpoint_every": 1000,
+    "eval_every": 1000,
+    "device": "cuda"
+  },
+  "eval": {
+    "mask_threshold": 0.5,
+    "log_every": 5,
+    "device": "cuda"
+  }
+}
