@@ -42,9 +42,27 @@ from query_tracker.ytvis_dataloader import build_dataloader
 _ANNOTATIONS_FILENAME = "annotations.json"
 _FRAMES_DIRNAME = "frames"
 
+_STATE_DICT_WRAPPER_KEYS = ("model", "state_dict", "model_state_dict")
+
+
+def _unwrap_state_dict(loaded: dict) -> dict:
+    """torch.load can return either a bare {param_name: tensor} state_dict,
+    or a wrapper dict (e.g. {"model": {...}, "optimizer": {...}, ...}, as
+    train.py's own _save_checkpoint produces, or whatever a given checkpoint
+    author chose). Unwraps one of the common wrapper key names if the
+    top-level dict isn't already a state_dict itself (state_dicts have
+    tensor values; wrapper dicts have a mix of dict/other values at the top
+    level, so a tensor-valued top level is treated as "already unwrapped")."""
+    if all(torch.is_tensor(v) for v in loaded.values()):
+        return loaded
+    for key in _STATE_DICT_WRAPPER_KEYS:
+        if key in loaded and isinstance(loaded[key], dict):
+            return loaded[key]
+    return loaded
+
 
 def _load_aggregator_weights(aggregator: Aggregator, checkpoint_path: str) -> None:
-    state_dict = torch.load(checkpoint_path, map_location="cpu")
+    state_dict = _unwrap_state_dict(torch.load(checkpoint_path, map_location="cpu"))
     prefix = "aggregator."
     aggregator_state = {
         key[len(prefix):]: value for key, value in state_dict.items() if key.startswith(prefix)
@@ -78,8 +96,13 @@ def load_query_head_warmstart(query_head: QueryHead, checkpoint_path: str) -> No
     `projection.*` has no counterpart in the checkpoint at all (VidEoMT has
     no equivalent of the 2048->1024 adapter this repo needs) and is left
     untouched, same as `class_head`.
+
+    Accepts either a bare state_dict or a wrapper dict with the actual
+    state_dict under a "model"/"state_dict"/"model_state_dict" key (common
+    checkpoint-export convention -- unwrapped automatically, see
+    `_unwrap_state_dict`).
     """
-    checkpoint_state = torch.load(checkpoint_path, map_location="cpu")
+    checkpoint_state = _unwrap_state_dict(torch.load(checkpoint_path, map_location="cpu"))
     model_state = query_head.state_dict()
 
     matched = {}

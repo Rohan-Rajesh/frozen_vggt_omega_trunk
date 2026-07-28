@@ -95,6 +95,7 @@ def run_inference(
     all_results = []
     dataload_time = inference_time = postprocess_time = 0.0
     num_done = 0
+    num_zero_detection_videos = 0
     start = time.perf_counter()
 
     iter_start = time.perf_counter()
@@ -115,6 +116,14 @@ def run_inference(
             postprocessed = postprocess_query_predictions(
                 outputs["class_logits"][0], outputs["mask_logits"][0], mask_threshold=mask_threshold
             )
+            if postprocessed["scores"].numel() == 0:
+                num_zero_detection_videos += 1
+                print(
+                    f"  [video {sample['video_id']}] 0 queries kept "
+                    f"(max real-class prob: {postprocessed['max_real_class_prob']:.4f}, "
+                    f"threshold is argmax != no-object, i.e. real-class prob > 0.5 for a 2-class head)",
+                    flush=True,
+                )
             all_results.extend(predictions_to_coco_results(sample["video_id"], postprocessed))
             t2 = time.perf_counter()
 
@@ -136,6 +145,16 @@ def run_inference(
                 )
 
         iter_start = time.perf_counter()
+
+    if num_zero_detection_videos:
+        print(
+            f"WARNING: {num_zero_detection_videos}/{total_videos} videos produced 0 detections "
+            f"(see per-video 'max real-class prob' lines above). If this is most/all videos, AP "
+            f"will come back as nan -- check whether this is expected (e.g. still early in "
+            f"training, class_head hasn't learned to fire outside of matcher-forced training "
+            f"supervision yet) vs. a real regression.",
+            flush=True,
+        )
 
     return all_results
 
@@ -227,3 +246,4 @@ _STAT_NAMES = [
     "AP", "AP50", "AP75", "APs", "APm", "APl",
     "AR1", "AR10", "AR100", "ARs", "ARm", "ARl",
 ]
+

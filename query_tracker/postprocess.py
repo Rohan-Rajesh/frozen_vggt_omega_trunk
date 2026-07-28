@@ -49,10 +49,20 @@ def postprocess_query_predictions(
 
     keep = labels != no_object_class
     if not keep.any():
+        # Diagnostic for the "zero detections -> nan AP" case: distinguishes
+        # "model just isn't confident yet" (max real-class prob well below
+        # 0.5, expected early in training -- see the postprocessing
+        # threshold discussion in the training-loop conversation) from
+        # "something is structurally wrong" (max real-class prob near 1.0
+        # but argmax still lands on no-object, which shouldn't be possible
+        # unless num_classes/no_object_class bookkeeping is off somewhere).
+        real_class_probs = mean_class_logits.softmax(dim=-1)[:, :no_object_class]
+        max_real_class_prob = real_class_probs.max().item() if real_class_probs.numel() else float("nan")
         return {
             "scores": scores.new_zeros((0,)),
             "labels": labels.new_zeros((0,), dtype=torch.int64),
             "masks": mask_logits.new_zeros((0, num_frames, *mask_logits.shape[-2:]), dtype=torch.bool),
+            "max_real_class_prob": max_real_class_prob,
         }
 
     kept_scores = scores[keep]
