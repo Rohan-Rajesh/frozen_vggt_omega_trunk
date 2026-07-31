@@ -192,17 +192,29 @@ class QueryTracker(nn.Module):
         self.aggregator.eval()
         return self
 
-    def forward(self, images: torch.Tensor, patch_h: int, patch_w: int) -> dict:
+    def forward(
+        self,
+        images: torch.Tensor,
+        patch_h: int,
+        patch_w: int,
+        attn_mask_probs: list[float] | None = None,
+    ) -> dict:
         """images: (T, 3, H, W) or (B, T, 3, H, W) preprocessed frame batch
         for ONE video (frames_to_patch_tokens unsqueezes a bare (T,3,H,W)).
+        attn_mask_probs: optional per-L2-block P_mask for EoMT-style masked
+        attention, forwarded to QueryHead.forward unchanged (see
+        query_head.py and train.py's mask-annealing schedule). None disables
+        masking (plain self-attention, no aux_outputs).
 
         Returns dict with:
           "patch_tokens": (B, T, N, 2*embed_dim), camera/register tokens stripped.
           "class_logits": (B, T, num_queries, num_classes).
           "mask_logits":  (B, T, num_queries, H_up, W_up).
+          "aux_outputs":  list of per-L2-block dicts (see QueryHead.forward),
+                          empty unless attn_mask_probs is not None.
         """
         patch_tokens = frames_to_patch_tokens(self.aggregator, images)
-        query_out = self.query_head(patch_tokens, patch_h, patch_w)
+        query_out = self.query_head(patch_tokens, patch_h, patch_w, attn_mask_probs=attn_mask_probs)
         return {"patch_tokens": patch_tokens, **query_out}
 
 
@@ -231,3 +243,4 @@ def build_dataloader_from_root(
         patch_size=patch_size,
         resize_mode=resize_mode,
     )
+

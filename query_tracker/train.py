@@ -46,20 +46,51 @@ with no model forward (it depends only on num_frames, num_queries, and each
 video's GT track count -- not on which queries end up matched or on any
 prediction content), and `loss_labels`/`forward` accept an explicit
 `ce_normalizer` override the same way they accept `num_masks`.
+
+Multi-GPU (DDP)
+----------------
+Launch with `torchrun --nproc_per_node=<num_gpus> -m query_tracker.train
+<args>` to train on multiple GPUs via DistributedDataParallel -- one process
+per GPU, each with its own model replica, gradients synced via all-reduce.
+Running `python -m query_tracker.train` directly (no torchrun) still works
+unchanged and trains on a single device, same as before.
+
+`--effective-batch-size` is a GLOBAL count (total videos per optimizer.step,
+matching VidEoMT's own convention), not per-GPU: with
+`--effective-batch-size 8` on 4 GPUs, each rank accumulates 2 videos per
+window, not 8 (world_size=1 -- the no-torchrun case -- reduces to today's
+single-process behavior exactly). This means the SAME two-pass
+normalization trap that motivated `ce_normalizer_for`/`num_masks` sharing
+applies again, one level up: `window_num_masks`/`window_ce_normalizer` must
+be computed over the FULL global window (all ranks' videos combined, via
+all-reduce), not just each rank's local slice -- otherwise DDP's gradient
+all-reduce (a SUM across ranks) would combine gradients that were each
+normalized against a different, rank-local total, which is the exact same
+sum(loss_i/norm_i) != sum(loss_i)/sum(norm_i) bug in a different guise.
+
+Gradients are only synced once per optimizer step (via `model.no_sync()`
+for every backward() except the window's last), not once per video --
+DDP's default is to all-reduce on every backward() call, which would be
+correct but waste world_size-1 extra all-reduces per accumulation window.
 """
 
 import argparse
 import datetime
+import os
 import time
 
 import torch
+import torch.distributed as dist
+from torch.nn.parallel import DistributedDataParallel
+from torch.utils.data import DistributedSampler
 
 from query_tracker.config import CONFIG
 from query_tracker.criterion import VideoSetCriterion
 from query_tracker.consistent_matcher import ConsistentHungarianMatcher
 from query_tracker.eval import run_evaluation
 from query_tracker.optim import build_optimizer, build_scheduler
-from query_tracker.query_tracker import QueryTracker, build_dataloader_from_root
+from query_tracker.query_tracker import QueryTracker
+from query_tracker.ytvis_dataloader import YTVISDataset, collate_fn
 
 
 def _to_device(sample: dict, device: torch.device) -> dict:
@@ -69,6 +100,82 @@ def _to_device(sample: dict, device: torch.device) -> dict:
         "masks": sample["masks"].to(device),
         "labels": sample["labels"].to(device),
     }
+
+
+def _is_distributed() -> bool:
+    """True iff launched via torchrun (which sets these env vars)."""
+    return "RANK" in os.environ and "WORLD_SIZE" in os.environ
+
+
+def _setup_distributed(device: torch.device) -> tuple[int, int, int]:
+    """Initializes the process group (NCCL for CUDA, gloo otherwise) and
+    returns (rank, local_rank, world_size). No-ops (returns (0, 0, 1)) if
+    not launched via torchrun -- see _is_distributed."""
+    if not _is_distributed():
+        return 0, 0, 1
+
+    rank = int(os.environ["RANK"])
+    local_rank = int(os.environ["LOCAL_RANK"])
+    world_size = int(os.environ["WORLD_SIZE"])
+
+    if device.type == "cuda":
+        visible = torch.cuda.device_count()
+        if local_rank >= visible:
+            raise RuntimeError(
+                f"torchrun launched local_rank={local_rank} (world_size={world_size}), but only "
+                f"{visible} CUDA device(s) are visible on this node. --nproc_per_node must match "
+                f"the number of GPUs actually allocated to this job (check your SLURM --gres/--gpus "
+                f"request against $SLURM_GPUS_ON_NODE or `nvidia-smi -L`)."
+            )
+
+    backend = "nccl" if device.type == "cuda" else "gloo"
+    dist.init_process_group(backend=backend)
+    if device.type == "cuda":
+        torch.cuda.set_device(local_rank)
+    return rank, local_rank, world_size
+
+
+def _split_window_size(effective_batch_size: int, world_size: int, rank: int) -> int:
+    """Splits a GLOBAL effective_batch_size as evenly as possible across
+    ranks -- e.g. 8 videos over 4 ranks -> 2 each; 10 over 4 -> [3,3,2,2]
+    (earlier ranks get the remainder, rather than requiring exact
+    divisibility)."""
+    base, remainder = divmod(effective_batch_size, world_size)
+    return base + (1 if rank < remainder else 0)
+
+
+def _all_reduce_sum(value: float, device: torch.device) -> float:
+    if not dist.is_available() or not dist.is_initialized():
+        return value
+    tensor = torch.tensor([value], dtype=torch.float64, device=device)
+    dist.all_reduce(tensor, op=dist.ReduceOp.SUM)
+    return tensor.item()
+
+
+def _mask_anneal_prob(start_iter: int, current_iter: int, end_iter: int, poly_power: float) -> float:
+    """One block's P_mask at `current_iter`: 1.0 before start_iter, 0.0 at/
+    after end_iter, polynomial decay in between -- matches VidEoMT's
+    AttentionMaskAnnealingHook.mask_annealing exactly (see the mask-annealing
+    design notes in memory)."""
+    if current_iter < start_iter:
+        return 1.0
+    if current_iter >= end_iter:
+        return 0.0
+    progress = (current_iter - start_iter) / (end_iter - start_iter)
+    return (1.0 - progress) ** poly_power
+
+
+def _mask_anneal_probs(step: int) -> list[float] | None:
+    """Per-block P_mask list at this training step, or None if mask
+    annealing is disabled (CONFIG.mask_annealing.enabled=False) -- see
+    query_head.py's run_l2_blocks (attn_mask_probs=None skips masking
+    entirely, including the extra per-block mask-head forward passes)."""
+    if not CONFIG.mask_annealing.enabled:
+        return None
+    return [
+        _mask_anneal_prob(start, step, end, CONFIG.mask_annealing.poly_power)
+        for start, end in zip(CONFIG.mask_annealing.start_iters, CONFIG.mask_annealing.end_iters)
+    ]
 
 
 def train(
@@ -88,104 +195,310 @@ def train(
     eval_every: int = CONFIG.train.eval_every,
 ) -> None:
     device = torch.device(device)
+    rank, local_rank, world_size = _setup_distributed(device)
+    is_main = rank == 0
+    if device.type == "cuda" and world_size > 1:
+        device = torch.device("cuda", local_rank)
 
-    model = QueryTracker(
+    raw_model = QueryTracker(
         checkpoint_path=vggt_checkpoint_path,
         patch_size=patch_size,
         query_head_checkpoint_path=videomt_checkpoint_path or None,
     ).to(device)
 
-    matcher = ConsistentHungarianMatcher()
-    criterion = VideoSetCriterion(matcher=matcher).to(device)
+    model = raw_model
+    if world_size > 1:
+        ddp_kwargs = {"device_ids": [local_rank]} if device.type == "cuda" else {}
+        model = DistributedDataParallel(
+            raw_model, find_unused_parameters=False, **ddp_kwargs
+        )
 
-    dataloader = build_dataloader_from_root(
-        train_root_path,
+    # Mask annealing's deep supervision produces one aux_outputs entry per L2
+    # block EXCLUDING the final one (l2_depth - 1) whenever it's enabled --
+    # see query_head.py's run_l2_blocks/forward. VideoSetCriterion needs this
+    # count upfront to build its default weight_dict (CONFIG.criterion.
+    # aux_loss_weight applied to every aux layer's loss terms).
+    num_aux_layers = (CONFIG.model.l2_depth - 1) if CONFIG.mask_annealing.enabled else 0
+    matcher = ConsistentHungarianMatcher()
+    criterion = VideoSetCriterion(matcher=matcher, num_aux_layers=num_aux_layers).to(device)
+
+    # Captures class_head's INPUT (output_queries) for diagnostics, without
+    # changing QueryHead's return contract (which criterion.py/
+    # consistent_matcher.py also consume) -- see the class-collapse
+    # investigation this was added for: bias values alone didn't explain a
+    # second collapse after fixing matcher.cost_class, so we need to see
+    # whether the problem is upstream of class_head (e.g. output_queries
+    # itself degenerate) rather than in class_head's own weights.
+    last_output_queries_stats = {}
+
+    def _capture_output_queries(module, args):
+        output_queries = args[0].detach()  # (B, num_queries, query_dim)
+        last_output_queries_stats["norm"] = output_queries.norm().item()
+        last_output_queries_stats["std"] = output_queries.std().item()
+        last_output_queries_stats["has_nan"] = bool(torch.isnan(output_queries).any())
+        last_output_queries_stats["has_inf"] = bool(torch.isinf(output_queries).any())
+
+        # Shared (across-query mean) vs per-query-diagnostic (deviation from
+        # that mean) decomposition -- tests whether class_head could plausibly
+        # be fitting a shortcut on the shared/DC component (e.g. inherited
+        # from Q^lrn / self.q.weight, which is the SAME fixed embedding for
+        # every training clip) rather than the genuinely per-query signal
+        # that should drive real-class-vs-no-object decisions. A large,
+        # growing shared_norm relative to per_query_deviation_norm supports
+        # that theory. See the class-collapse investigation this was added for.
+        shared_component = output_queries.mean(dim=1, keepdim=True)  # (B, 1, query_dim)
+        per_query_deviation = output_queries - shared_component
+        last_output_queries_stats["shared_norm"] = shared_component.norm().item()
+        last_output_queries_stats["per_query_deviation_norm"] = per_query_deviation.norm(dim=-1).mean().item()
+
+    raw_model.query_head.class_head.register_forward_pre_hook(_capture_output_queries)
+
+    dataset = YTVISDataset(
+        os.path.join(train_root_path, "annotations.json"),
+        os.path.join(train_root_path, "frames"),
         num_frames=num_frames,
-        batch_size=1,
         is_train=True,
         image_resolution=image_resolution,
         patch_size=patch_size,
     )
+    sampler = DistributedSampler(dataset, num_replicas=world_size, rank=rank, shuffle=True) if world_size > 1 else None
+    dataloader = torch.utils.data.DataLoader(
+        dataset,
+        batch_size=1,
+        shuffle=(sampler is None),
+        sampler=sampler,
+        num_workers=CONFIG.data.num_workers,
+        collate_fn=collate_fn,
+        drop_last=True,
+    )
 
-    optimizer = build_optimizer(model)
+    optimizer = build_optimizer(raw_model)
     scheduler = build_scheduler(optimizer, max_iters=max_iters)
 
-    data_iter = _infinite(dataloader)
+    # effective_batch_size is GLOBAL (total videos per optimizer.step across
+    # all ranks); each rank accumulates its own share, see _split_window_size.
+    local_window_size = _split_window_size(effective_batch_size, world_size, rank)
+
+    data_iter = _infinite(dataloader, sampler)
     step = 0
     train_start = time.perf_counter()
     while step < max_iters:
-        window = [_to_device(next(data_iter)[0], device) for _ in range(effective_batch_size)]
+        local_window = [_to_device(next(data_iter), device) for _ in range(local_window_size)]
 
-        # Pass 1: window-wide loss normalizers, no model forward needed.
-        window_targets = [{"labels": sample["labels"]} for sample in window]
-        window_num_masks = max(sum(len(t["labels"]) for t in window_targets), 1)
-        window_ce_normalizer = criterion.ce_normalizer_for(
-            num_frames=num_frames, num_queries=model.query_head.num_queries, targets=window_targets
+        # Pass 1: window-wide loss normalizers. Computed locally with no
+        # model forward, then all-reduced across ranks so every rank
+        # normalizes against the SAME global total -- see module docstring
+        # for why this must span ranks, not just this rank's local videos.
+        local_targets = [{"labels": sample["labels"]} for sample in local_window]
+        local_num_masks = sum(len(t["labels"]) for t in local_targets)
+        local_ce_normalizer = criterion.ce_normalizer_for(
+            num_frames=num_frames, num_queries=raw_model.query_head.num_queries, targets=local_targets
         )
+        window_num_masks = max(_all_reduce_sum(local_num_masks, device), 1)
+        window_ce_normalizer = _all_reduce_sum(local_ce_normalizer, device)
 
         optimizer.zero_grad(set_to_none=True)
-        window_losses = {"loss_ce": 0.0, "loss_mask": 0.0, "loss_dice": 0.0}
+        window_losses = {k: 0.0 for k in criterion.weight_dict}
+        last_class_logits = None
 
-        # Pass 2: one forward+backward per video, sharing the fixed normalizers.
-        for sample in window:
+        # Per-block P_mask for EoMT-style masked attention/deep supervision,
+        # fixed for this whole optimizer step (recomputed only once per
+        # step, not per video in the window) -- see mask-annealing design
+        # notes in memory and _mask_anneal_probs above.
+        attn_mask_probs = _mask_anneal_probs(step)
+
+        # Pass 2: one forward+backward per LOCAL video, sharing the
+        # GLOBAL normalizers. DDP syncs gradients (all-reduce) automatically
+        # on backward() -- no_sync() suppresses that for every video except
+        # the window's last, so ranks sync once per optimizer step (matching
+        # a true batched call) instead of once per video.
+        for i, sample in enumerate(local_window):
             patch_h = sample["height"] // patch_size
             patch_w = sample["width"] // patch_size
 
-            outputs = model(sample["image"], patch_h, patch_w)
-            targets = [{"labels": sample["labels"], "masks": sample["masks"]}]
-
-            losses = criterion(
-                outputs, targets, num_masks=window_num_masks, ce_normalizer=window_ce_normalizer
+            is_last_in_window = i == len(local_window) - 1
+            sync_context = (
+                model.no_sync() if (world_size > 1 and not is_last_in_window) else _null_context()
             )
-            weighted = sum(criterion.weight_dict[k] * v for k, v in losses.items())
-            # Divide by effective_batch_size so per-video backward() calls sum to
-            # the same total gradient a single batched loss.backward() would give
-            # (loss_ce is already a per-video mean over a fixed-size tensor; this
-            # additional /effective_batch_size makes it a mean over the window
-            # too, consistent with loss_mask/loss_dice's window-wide normalization).
-            (weighted / effective_batch_size).backward()
+            with sync_context:
+                outputs = model(sample["image"], patch_h, patch_w, attn_mask_probs=attn_mask_probs)
+                last_class_logits = outputs["class_logits"].detach()
+                targets = [{"labels": sample["labels"], "masks": sample["masks"]}]
+
+                losses = criterion(
+                    outputs, targets, num_masks=window_num_masks, ce_normalizer=window_ce_normalizer
+                )
+                weighted = sum(criterion.weight_dict[k] * v for k, v in losses.items())
+                # Divide by the GLOBAL effective_batch_size (not local_window_size)
+                # so gradients summed via DDP's all-reduce across ranks match what a
+                # single true-batched loss.backward() over the whole global window
+                # would produce -- same reasoning as the single-GPU case, extended
+                # across ranks: DDP's all-reduce SUMS each rank's local gradient sum,
+                # so each video's contribution must already be pre-divided by the
+                # full global count, not just this rank's local count.
+                (weighted / effective_batch_size).backward()
 
             for k, v in losses.items():
                 window_losses[k] += v.item() / effective_batch_size
 
         torch.nn.utils.clip_grad_norm_(
-            [p for p in model.parameters() if p.requires_grad], max_norm=CONFIG.optim.grad_clip_max_norm
+            [p for p in raw_model.parameters() if p.requires_grad], max_norm=CONFIG.optim.grad_clip_max_norm
         )
+
+        # class_head diagnostics, captured BEFORE optimizer.step() (which would
+        # otherwise update the weights out from under this snapshot) -- added
+        # to distinguish "class_head's gradient is genuinely near-zero /
+        # something is broken in its training signal" from "loss_ce's value is
+        # just small and rounds to 0.0000 in the log at 4 decimal places".
+        # See the class-collapse investigation this was added for.
+        class_head_weight_norm = raw_model.query_head.class_head.weight.detach().norm().item()
+        class_head_grad_norm = (
+            raw_model.query_head.class_head.weight.grad.detach().norm().item()
+            if raw_model.query_head.class_head.weight.grad is not None
+            else float("nan")
+        )
+        # Bias values directly (not just norm): a Linear layer collapsing to
+        # "always predict no-object" for every query, regardless of input,
+        # shows up as the bias term alone driving the decision -- bias gets
+        # gradient contribution from every example regardless of features, so
+        # it saturates fastest under severe, consistent class imbalance. Class
+        # index order matches CriterionConfig.num_classes + 1: real class(es)
+        # first, no-object last.
+        class_head_bias = raw_model.query_head.class_head.bias.detach().tolist()
+        # query_updater is a plain Linear applied to Q_{t-1} in fuse_queries
+        # (Q_t^F = query_updater(Q_{t-1}) + Q^lrn) -- its bias is a candidate
+        # source of the growing shared/DC component in output_queries: a
+        # Linear layer's bias is EXACTLY a shared, input-independent additive
+        # term, injected fresh every frame and compounding across a clip's T
+        # frames. See the class-collapse investigation this was added for.
+        query_updater_bias_norm = raw_model.query_head.query_updater.bias.detach().norm().item()
+        query_updater_weight_norm = raw_model.query_head.query_updater.weight.detach().norm().item()
+        q_lrn_norm = raw_model.query_head.q.weight.detach().norm().item()
+        if last_class_logits is not None:
+            real_class_probs = last_class_logits.softmax(dim=-1)[..., :-1]
+            diag_min, diag_mean, diag_max = (
+                real_class_probs.min().item(), real_class_probs.mean().item(), real_class_probs.max().item()
+            )
+            # RAW (pre-softmax) logits for the first 10 queries, last frame of
+            # the last local video processed this step -- shows the actual
+            # numbers driving collapse instead of only softmax'd summary
+            # stats, e.g. distinguishes "all logits uniformly very negative"
+            # (supports a shared/non-diverse output_queries component
+            # dominating class_head's weight) from "one enormous outlier
+            # logit skewing softmax" or other patterns summary stats hide.
+            raw_logits_sample = last_class_logits[0, -1, :10].tolist()
+        else:
+            diag_min = diag_mean = diag_max = float("nan")
+            raw_logits_sample = []
+
         optimizer.step()
         scheduler.step()
 
-        if step % log_every == 0:
+        # window_losses currently holds each rank's LOCAL share of the total
+        # (each video divided by the global effective_batch_size already, so
+        # summing across ranks -- not averaging -- gives the true global mean).
+        for k in window_losses:
+            window_losses[k] = _all_reduce_sum(window_losses[k], device)
+
+        if is_main and step % log_every == 0:
             lr = optimizer.param_groups[0]["lr"]
             total_loss = sum(window_losses.values())
             elapsed = time.perf_counter() - train_start
             per_iter = elapsed / (step + 1)
             eta = datetime.timedelta(seconds=int(per_iter * (max_iters - step - 1)))
+            aux_loss_total = sum(v for k, v in window_losses.items() if "_aux_" in k)
             print(
                 f"iter {step:6d}/{max_iters}  eta {eta}  "
                 f"total_loss {total_loss:.4f}  "
                 f"loss_ce {window_losses['loss_ce']:.4f}  "
                 f"loss_mask {window_losses['loss_mask']:.4f}  "
                 f"loss_dice {window_losses['loss_dice']:.4f}  "
-                f"lr {lr:.3e}",
+                f"loss_aux_total {aux_loss_total:.4f}  "
+                f"lr {lr:.3e}  "
+                f"world_size {world_size}",
+                flush=True,
+            )
+            if attn_mask_probs is not None:
+                probs_str = "/".join(f"{p:.3f}" for p in attn_mask_probs)
+                print(f"    [diag] mask_anneal P_mask per L2 block: [{probs_str}]", flush=True)
+            bias_str = "/".join(f"{b:.4f}" for b in class_head_bias)
+            print(
+                f"    [diag] class_head weight_norm {class_head_weight_norm:.4f}  "
+                f"grad_norm {class_head_grad_norm:.6f}  "
+                f"bias(real.../no-object) [{bias_str}]  "
+                f"real_class_prob(min/mean/max on last local batch) "
+                f"{diag_min:.4f}/{diag_mean:.4f}/{diag_max:.4f}",
+                flush=True,
+            )
+            oq = last_output_queries_stats
+            print(
+                f"    [diag] output_queries (class_head's input) "
+                f"norm {oq.get('norm', float('nan')):.4f}  "
+                f"std {oq.get('std', float('nan')):.6f}  "
+                f"has_nan {oq.get('has_nan')}  has_inf {oq.get('has_inf')}",
+                flush=True,
+            )
+            shared_norm = oq.get("shared_norm", float("nan"))
+            per_query_norm = oq.get("per_query_deviation_norm", float("nan"))
+            ratio = shared_norm / per_query_norm if per_query_norm else float("nan")
+            print(
+                f"    [diag] output_queries decomposition: shared(mean-across-queries) "
+                f"norm {shared_norm:.4f}  per_query_deviation norm(mean) {per_query_norm:.4f}  "
+                f"shared/per_query ratio {ratio:.2f}x",
+                flush=True,
+            )
+            logits_str = "  ".join(
+                f"q{i}=[{pair[0]:.3f},{pair[1]:.3f}]" for i, pair in enumerate(raw_logits_sample)
+            )
+            print(f"    [diag] raw class_logits, first 10 queries (real,no-object): {logits_str}", flush=True)
+            print(
+                f"    [diag] query_updater bias_norm {query_updater_bias_norm:.4f}  "
+                f"weight_norm {query_updater_weight_norm:.4f}  "
+                f"q (Q^lrn) weight_norm {q_lrn_norm:.4f}",
                 flush=True,
             )
 
-        if checkpoint_every and step > 0 and step % checkpoint_every == 0:
-            _save_checkpoint(model, optimizer, scheduler, step, output_dir)
+        if is_main and checkpoint_every and step > 0 and step % checkpoint_every == 0:
+            _save_checkpoint(raw_model, optimizer, scheduler, step, output_dir)
 
         if eval_every and test_root_path and step > 0 and step % eval_every == 0:
-            _run_periodic_eval(model, test_root_path, step, num_frames, image_resolution, patch_size, device)
+            if is_main:
+                _run_periodic_eval(raw_model, test_root_path, step, num_frames, image_resolution, patch_size, device)
+            _barrier()
 
         step += 1
 
-    _save_checkpoint(model, optimizer, scheduler, step, output_dir)
-    if test_root_path:
-        _run_periodic_eval(model, test_root_path, step, num_frames, image_resolution, patch_size, device)
+    if is_main:
+        _save_checkpoint(raw_model, optimizer, scheduler, step, output_dir)
+        if test_root_path:
+            _run_periodic_eval(raw_model, test_root_path, step, num_frames, image_resolution, patch_size, device)
+    _barrier()
+
+    if world_size > 1:
+        dist.destroy_process_group()
 
 
-def _infinite(dataloader: torch.utils.data.DataLoader):
+class _null_context:
+    def __enter__(self):
+        return None
+
+    def __exit__(self, *exc_info):
+        return False
+
+
+def _barrier() -> None:
+    if dist.is_available() and dist.is_initialized():
+        dist.barrier()
+
+
+def _infinite(dataloader: torch.utils.data.DataLoader, sampler: DistributedSampler | None):
+    epoch = 0
     while True:
-        yield from dataloader
+        if sampler is not None:
+            sampler.set_epoch(epoch)
+        for batch in dataloader:
+            yield batch[0]
+        epoch += 1
 
 
 def _run_periodic_eval(
@@ -218,8 +531,6 @@ def _save_checkpoint(
     step: int,
     output_dir: str,
 ) -> None:
-    import os
-
     os.makedirs(output_dir, exist_ok=True)
     path = os.path.join(output_dir, f"query_tracker_step{step}.pt")
     torch.save(
@@ -284,3 +595,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+

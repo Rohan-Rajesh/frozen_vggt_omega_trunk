@@ -18,10 +18,16 @@ Adapted for this codebase (see the VidEoMT integration notes in memory):
   using the GT track's full (T, H, W) mask stack (all-zero in frames the
   track is absent) -- this matches VidEoMT's own loss_masks behavior exactly
   and needs no extra per-track active-span bookkeeping.
-- No aux_outputs / deep supervision (QueryHead doesn't produce intermediate
-  per-block predictions today -- see query_head.py).
 - outputs use this repo's own key names ("class_logits", "mask_logits"),
   not VidEoMT's ("pred_logits", "pred_masks").
+- Deep supervision (outputs["aux_outputs"], one dict per L2 block excluding
+  the final one, only populated when mask annealing is enabled -- see
+  query_head.py's run_l2_blocks/forward) reuses the FINAL layer's matcher
+  indices for every aux layer rather than re-matching per layer, matching
+  standard DETR/Mask2Former deep-supervision convention: intermediate
+  predictions are supervised against whichever GT track the final layer
+  matched that query to, since re-running Hungarian matching per layer would
+  let different layers disagree on which query represents which track.
 """
 
 import torch
@@ -36,12 +42,22 @@ from query_tracker.point_sampling import (
 )
 
 
-def default_weight_dict() -> dict[str, float]:
-    return {
+def default_weight_dict(num_aux_layers: int = 0) -> dict[str, float]:
+    """num_aux_layers: len(outputs["aux_outputs"]) this criterion will see
+    (0 when mask annealing is disabled/fully decayed, since QueryHead then
+    returns no aux_outputs at all -- see query_head.py). Aux layers use
+    CONFIG.criterion.aux_loss_weight for every loss term, per Mask2Former/
+    EoMT convention (a single shared weight for all intermediate layers,
+    typically equal to the final layer's own weight)."""
+    weights = {
         "loss_ce": CONFIG.criterion.loss_ce_weight,
         "loss_mask": CONFIG.criterion.loss_mask_weight,
         "loss_dice": CONFIG.criterion.loss_dice_weight,
     }
+    for i in range(num_aux_layers):
+        for name in ("loss_ce", "loss_mask", "loss_dice"):
+            weights[f"{name}_aux_{i}"] = CONFIG.criterion.aux_loss_weight
+    return weights
 
 
 def downsample_masks(masks: torch.Tensor, size: tuple[int, int]) -> torch.Tensor:
@@ -89,6 +105,7 @@ class VideoSetCriterion(nn.Module):
         num_points: int = CONFIG.criterion.num_points,
         oversample_ratio: float = CONFIG.criterion.oversample_ratio,
         importance_sample_ratio: float = CONFIG.criterion.importance_sample_ratio,
+        num_aux_layers: int = 0,
     ) -> None:
         """
         Args:
@@ -98,7 +115,15 @@ class VideoSetCriterion(nn.Module):
                 class_head must output num_classes + 1 logits.
             weight_dict: loss name -> relative weight (e.g. {"loss_ce": 1,
                 "loss_mask": 1, "loss_dice": 1}). Defaults to
-                `default_weight_dict()` (CONFIG.criterion.loss_*_weight).
+                `default_weight_dict(num_aux_layers)` (CONFIG.criterion.
+                loss_*_weight plus CONFIG.criterion.aux_loss_weight for each
+                of num_aux_layers aux layers).
+            num_aux_layers: how many aux (intermediate L2 block) layers this
+                criterion should expect/weight -- must match len(outputs[
+                "aux_outputs"]) whenever mask annealing is enabled (i.e.
+                l2_depth - 1; see query_head.py's run_l2_blocks). Only used
+                to build the default weight_dict; ignored if weight_dict is
+                passed explicitly.
             eos_coef: classification weight for the no-object class.
             losses: subset of {"labels", "masks"} to compute. Defaults to
                 CONFIG.criterion.losses.
@@ -106,7 +131,7 @@ class VideoSetCriterion(nn.Module):
         super().__init__()
         self.num_classes = num_classes
         self.matcher = matcher
-        self.weight_dict = weight_dict if weight_dict is not None else default_weight_dict()
+        self.weight_dict = weight_dict if weight_dict is not None else default_weight_dict(num_aux_layers)
         self.eos_coef = eos_coef
         self.losses = losses if losses is not None else list(CONFIG.criterion.losses)
 
@@ -274,7 +299,10 @@ class VideoSetCriterion(nn.Module):
     ) -> dict[str, torch.Tensor]:
         """
         Args:
-            outputs: dict with "class_logits" (B, T, Q, C) and "mask_logits" (B, T, Q, H, W).
+            outputs: dict with "class_logits" (B, T, Q, C) and "mask_logits"
+                (B, T, Q, H, W), and optionally "aux_outputs" (list of dicts,
+                same two keys each, one per L2 block excluding the final one
+                -- see module docstring for how these are supervised).
             targets: list of length B, each a dict with "labels" (num_gts,)
                 and "masks" (num_gts, T, H_full, W_full) at the dataloader's
                 full image resolution -- downsampled here (once) to
@@ -299,7 +327,12 @@ class VideoSetCriterion(nn.Module):
             clips in the window.
 
         Returns:
-            dict of loss name -> scalar tensor.
+            dict of loss name -> scalar tensor. If outputs["aux_outputs"] is
+            present and non-empty, also includes "loss_ce_aux_i"/
+            "loss_mask_aux_i"/"loss_dice_aux_i" for each aux layer i (0 ==
+            earliest L2 block), each already included in weight_dict lookup
+            the same way as the final-layer losses (see
+            aux_default_weight_dict/CONFIG.criterion.aux_loss_weight).
         """
         mask_h, mask_w = outputs["mask_logits"].shape[-2:]
         targets = [
@@ -319,6 +352,16 @@ class VideoSetCriterion(nn.Module):
         losses = {}
         for loss in self.losses:
             losses.update(self.get_loss(loss, outputs, targets, indices, num_masks, ce_normalizer=ce_normalizer))
+
+        # Deep supervision: same matcher indices as the final layer (see
+        # module docstring for why aux layers are not re-matched), same
+        # normalizers (num_masks/ce_normalizer are already window-wide totals
+        # independent of which layer's predictions are being scored).
+        for i, aux in enumerate(outputs.get("aux_outputs", [])):
+            for loss in self.losses:
+                aux_losses = self.get_loss(loss, aux, targets, indices, num_masks, ce_normalizer=ce_normalizer)
+                losses.update({f"{k}_aux_{i}": v for k, v in aux_losses.items()})
+
         return losses
 
     def __repr__(self, _repr_indent: int = 4) -> str:
@@ -335,3 +378,4 @@ class VideoSetCriterion(nn.Module):
         ]
         lines = [head] + [" " * _repr_indent + line for line in body]
         return "\n".join(lines)
+

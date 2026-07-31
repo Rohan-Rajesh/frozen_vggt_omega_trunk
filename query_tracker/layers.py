@@ -31,6 +31,19 @@ def build_l2_blocks(dim: int = 1024, num_heads: int = 16, depth: int = 4, mlp_ra
     )
 
 
+def block_forward_with_attn_mask(block: Block, x: torch.Tensor, attn_mask: torch.Tensor | None) -> torch.Tensor:
+    """Reproduces `timm.models.vision_transformer.Block.forward`'s residual
+    structure, but threads `attn_mask` into the attention call -- `Block.
+    forward` itself takes no such argument even though `Block.attn.forward`
+    (an SDPA-style additive mask, see `timm.models.vision_transformer.
+    Attention.forward`) does. Needed for masked attention/mask annealing
+    (see run_l2_blocks in query_head.py): attn_mask is None outside masking
+    (identical to calling block(x) directly)."""
+    x = x + block.drop_path1(block.ls1(block.attn(block.norm1(x), attn_mask=attn_mask)))
+    x = x + block.drop_path2(block.ls2(block.mlp(block.norm2(x))))
+    return x
+
+
 class ScaleBlock(nn.Module):
     """2x spatial upsample: ConvTranspose2d -> GELU -> depthwise Conv2d -> LayerNorm2d."""
 
@@ -52,3 +65,4 @@ class ScaleBlock(nn.Module):
 def build_upscale(dim: int = 1024, num_stages: int = 2) -> nn.Sequential:
     """Each stage doubles spatial resolution; `num_stages=2` -> 4x total."""
     return nn.Sequential(*[ScaleBlock(dim) for _ in range(num_stages)])
+

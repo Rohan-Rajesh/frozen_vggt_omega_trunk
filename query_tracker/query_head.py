@@ -18,7 +18,7 @@ import torch
 import torch.nn as nn
 
 from query_tracker.config import CONFIG
-from query_tracker.layers import build_l2_blocks, build_upscale
+from query_tracker.layers import block_forward_with_attn_mask, build_l2_blocks, build_upscale
 
 
 class QueryHead(nn.Module):
@@ -68,15 +68,111 @@ class QueryHead(nn.Module):
             return learned_queries
         return self.query_updater(prev_output_queries) + learned_queries
 
-    def run_l2_blocks(self, fused_queries: torch.Tensor, patch_tokens: torch.Tensor) -> torch.Tensor:
-        """Joint self-attention over [fused_queries; patch_tokens]; only the
-        refined query outputs are returned (refined patch tokens discarded,
-        per the design doc)."""
+    def predict_mask_logits(self, queries: torch.Tensor, patch_tokens: torch.Tensor) -> torch.Tensor:
+        """queries: (B, num_queries, query_dim). patch_tokens: (B, N, query_dim)
+        (patch-grid resolution, NOT upscaled). Returns (B, num_queries, N)
+        mask logits at patch-grid resolution -- used both for masked
+        attention (see run_l2_blocks) and, at the final block, as the input
+        to upscale_patch_tokens for the returned full-res mask_logits."""
+        mask_embed = self.mask_head(queries)  # (B, num_queries, query_dim)
+        return torch.einsum("bqd,bnd->bqn", mask_embed, patch_tokens)
+
+    def run_l2_blocks(
+        self,
+        fused_queries: torch.Tensor,
+        patch_tokens: torch.Tensor,
+        attn_mask_probs: list[torch.Tensor] | None = None,
+    ) -> dict[str, list[torch.Tensor] | torch.Tensor]:
+        """Joint self-attention over [queries; patch_tokens] at each of
+        `self.blocks`, with EoMT-style masked attention: before block i runs,
+        an intermediate mask is predicted from the queries currently entering
+        that block (same mask_head/patch-dot-product mechanism as the final
+        mask output, but at patch-grid resolution -- no upscale needed just
+        to gate attention). Each query is independently restricted to attend
+        only to patches inside its own predicted mask with probability
+        `attn_mask_probs[i]` (0.0 = never masked, i.e. plain self-attention,
+        1.0 = always masked); unmasked queries and all patch<->patch/query
+        attention are completely unaffected. A query whose predicted mask is
+        empty falls back to full (unmasked) attention for that query, since
+        gating it to zero patches would produce an all -inf attention row and
+        NaN after softmax (see the mask-annealing design notes in memory).
+
+        `attn_mask_probs=None` (default) skips masking entirely (identical to
+        the pre-annealing behavior: plain `block(x)` calls, no intermediate
+        mask prediction) -- e.g. for eval/inference once annealing has fully
+        decayed to 0.0 everywhere, this avoids the wasted mask-head calls.
+
+        Mask prediction is anchored to each block's OWN output (not its
+        input): block i's output queries predict the mask that (a) gates
+        block i+1's query-to-patch attention and (b) is block i's auxiliary
+        deep-supervision target. Block 0's attention is gated by a mask
+        predicted from the queries entering block 0 (`fused_queries`, pre-L2
+        refinement) since no block output exists yet at that point.
+
+        Returns dict with "output_queries" (B, num_queries, query_dim, final
+        block's query output), "block_query_outputs" (list of (B,
+        num_queries, query_dim), one per block INCLUDING the final one -- for
+        class_head deep supervision), and "aux_mask_logits" (list of (B,
+        num_queries, N) patch-grid-resolution mask logits, one per block
+        INCLUDING the final block, i.e. len == len(self.blocks) -- the caller
+        uses the last entry as the final mask output's basis, and all entries
+        for deep supervision).
+        """
         num_queries = fused_queries.shape[1]
-        x = torch.cat([fused_queries, patch_tokens], dim=1)
-        for block in self.blocks:
-            x = block(x)
-        return x[:, :num_queries]
+        queries = fused_queries
+        gating_mask_logits = self.predict_mask_logits(queries, patch_tokens)
+
+        block_query_outputs = []
+        aux_mask_logits = []
+        for i, block in enumerate(self.blocks):
+            attn_mask = None
+            prob = attn_mask_probs[i] if attn_mask_probs is not None else None
+            if prob is not None and float(prob) > 0.0:
+                attn_mask = self._build_attn_mask(gating_mask_logits, patch_tokens.shape[1], prob)
+
+            x = torch.cat([queries, patch_tokens], dim=1)
+            x = block_forward_with_attn_mask(block, x, attn_mask)
+            queries = x[:, :num_queries]
+
+            block_query_outputs.append(queries)
+            gating_mask_logits = self.predict_mask_logits(queries, patch_tokens)
+            aux_mask_logits.append(gating_mask_logits)
+
+        return {
+            "output_queries": queries,
+            "block_query_outputs": block_query_outputs,
+            "aux_mask_logits": aux_mask_logits,
+        }
+
+    @staticmethod
+    def _build_attn_mask(mask_logits: torch.Tensor, num_patches: int, prob: torch.Tensor) -> torch.Tensor:
+        """mask_logits: (B, num_queries, N). Returns an additive attention
+        mask (B, 1, num_queries + N, num_queries + N) for SDPA, with 0.0
+        where attention is allowed and -inf where it's blocked. Only the
+        query-to-patch sub-block (rows [0:num_queries], cols
+        [num_queries:num_queries+N]) is ever restricted -- query-to-query,
+        patch-to-patch, and patch-to-query stay fully open (see class
+        docstring / mask-annealing design notes)."""
+        batch_size, num_queries = mask_logits.shape[:2]
+        total = num_queries + num_patches
+        device, dtype = mask_logits.device, mask_logits.dtype
+
+        predicted_fg = mask_logits.sigmoid() > 0.5  # (B, num_queries, N)
+        query_is_masked = torch.rand(batch_size, num_queries, device=device) < prob  # (B, num_queries)
+        # Empty-mask fallback: a query with no foreground patches predicted
+        # falls back to unmasked (full) attention -- masking it would zero
+        # out its entire query-to-patch attention row, producing all -inf
+        # logits and NaN after softmax.
+        has_foreground = predicted_fg.any(dim=-1)  # (B, num_queries)
+        apply_mask = query_is_masked & has_foreground  # (B, num_queries)
+
+        block_bias = torch.zeros(batch_size, num_queries, num_patches, device=device, dtype=dtype)
+        block_bias = torch.where(predicted_fg, block_bias, torch.finfo(dtype).min)
+        block_bias = torch.where(apply_mask.unsqueeze(-1), block_bias, torch.zeros_like(block_bias))
+
+        attn_mask = torch.zeros(batch_size, total, total, device=device, dtype=dtype)
+        attn_mask[:, :num_queries, num_queries:] = block_bias
+        return attn_mask.unsqueeze(1)  # (B, 1, total, total) -- broadcasts over heads
 
     def upscale_patch_tokens(self, patch_tokens: torch.Tensor, patch_h: int, patch_w: int) -> torch.Tensor:
         """(B, N, D) patch tokens -> (B, D, H_up, W_up) upsampled feature map."""
@@ -94,6 +190,7 @@ class QueryHead(nn.Module):
         patch_h: int,
         patch_w: int,
         prev_output_queries: torch.Tensor | None,
+        attn_mask_probs: list[torch.Tensor] | None = None,
     ) -> dict[str, torch.Tensor]:
         """Run one frame's worth of query propagation.
 
@@ -104,57 +201,125 @@ class QueryHead(nn.Module):
             patch_h, patch_w: patch grid dims for this frame (N == patch_h * patch_w).
             prev_output_queries: (B, num_queries, query_dim) output queries
                 from the previous frame, or None for the first frame.
+            attn_mask_probs: optional per-block P_mask for masked attention
+                (see run_l2_blocks); None disables masking entirely.
 
         Returns:
             dict with "class_logits" (B, num_queries, num_classes),
-            "mask_logits" (B, num_queries, H_up, W_up), and "output_queries"
-            (B, num_queries, query_dim) to feed into the next frame.
+            "mask_logits" (B, num_queries, H_up, W_up), "output_queries"
+            (B, num_queries, query_dim) to feed into the next frame, and
+            "aux_outputs" (list of dicts, one per L2 block INCLUDING the
+            final one, each with that block's own "class_logits" and
+            "mask_logits" at the SAME (H_up, W_up) resolution as the top-level
+            "mask_logits" -- for mask-annealing's required deep supervision;
+            see the mask-annealing design notes in memory).
         """
         batch_size = patch_tokens.shape[0]
         fused_queries = self.fuse_queries(prev_output_queries, batch_size)
 
-        output_queries = self.run_l2_blocks(fused_queries, patch_tokens)
+        l2_out = self.run_l2_blocks(fused_queries, patch_tokens, attn_mask_probs=attn_mask_probs)
+        output_queries = l2_out["output_queries"]
+        block_query_outputs = l2_out["block_query_outputs"]  # list of (B, num_queries, query_dim)
+
+        # upscaled_features is the SAME learned (self.upscale conv stack)
+        # full-resolution feature map used for every block's mask logits --
+        # only mask_embed (from that block's own queries) varies per block.
+        # This keeps self.upscale's conv weights on the gradient path from
+        # every mask loss (final AND aux), unlike naively upsampling
+        # patch-grid-resolution logits post-hoc, which would leave
+        # self.upscale receiving no gradient at all.
+        upscaled_features = self.upscale_patch_tokens(patch_tokens, patch_h, patch_w)  # (B, D, H_up, W_up)
 
         class_logits = self.class_head(output_queries)
+        mask_logits = self._mask_logits_from_queries(output_queries, upscaled_features)
 
-        mask_embed = self.mask_head(output_queries)  # (B, num_queries, query_dim)
-        upscaled_features = self.upscale_patch_tokens(patch_tokens, patch_h, patch_w)  # (B, D, H_up, W_up)
-        mask_logits = torch.einsum("bqd,bdhw->bqhw", mask_embed, upscaled_features)
+        # Each block's OWN query output (not the final block's) supervises
+        # its own aux class/mask prediction -- see run_l2_blocks' docstring.
+        aux_outputs = []
+        if attn_mask_probs is not None:
+            for block_queries in block_query_outputs[:-1]:
+                aux_outputs.append({
+                    "class_logits": self.class_head(block_queries),
+                    "mask_logits": self._mask_logits_from_queries(block_queries, upscaled_features),
+                })
 
         return {
             "class_logits": class_logits,
             "mask_logits": mask_logits,
             "output_queries": output_queries,
+            "aux_outputs": aux_outputs,
         }
 
-    def forward(self, patch_tokens: torch.Tensor, patch_h: int, patch_w: int) -> dict[str, torch.Tensor]:
+    def _mask_logits_from_queries(self, queries: torch.Tensor, upscaled_features: torch.Tensor) -> torch.Tensor:
+        """queries: (B, num_queries, query_dim). upscaled_features: (B, D,
+        H_up, W_up). Returns (B, num_queries, H_up, W_up) full-resolution
+        mask logits -- same mask_head + dot-product mechanism as the
+        original (pre-annealing) single-call version, just callable per
+        block now."""
+        mask_embed = self.mask_head(queries)  # (B, num_queries, query_dim)
+        return torch.einsum("bqd,bdhw->bqhw", mask_embed, upscaled_features)
+
+    def forward(
+        self,
+        patch_tokens: torch.Tensor,
+        patch_h: int,
+        patch_w: int,
+        attn_mask_probs: list[torch.Tensor] | None = None,
+    ) -> dict[str, torch.Tensor]:
         """Run query propagation over a full clip.
 
         Args:
             patch_tokens: (B, T, N, vggt_dim) patch tokens for every frame in
                 the clip (T is the temporal/frame axis).
             patch_h, patch_w: patch grid dims (same for every frame in the clip).
+            attn_mask_probs: optional per-block P_mask for masked attention,
+                forwarded unchanged to every frame (see run_l2_blocks/
+                forward_frame). None disables masking.
 
         Returns:
             dict with "class_logits" (B, T, num_queries, num_classes) and
             "mask_logits" (B, T, num_queries, H_up, W_up), stacked over frames
-            in temporal order.
+            in temporal order, plus "aux_outputs" (list of dicts, one per L2
+            block excluding the final one, each with "class_logits"/
+            "mask_logits" of the SAME (B, T, ...) shape as the top-level
+            outputs -- for mask-annealing's deep supervision).
         """
         batch_size, num_frames, _, _ = patch_tokens.shape
         projected = self.projection(patch_tokens)  # (B, T, N, query_dim)
 
         class_logits_per_frame = []
         mask_logits_per_frame = []
+        aux_class_logits_per_frame = None
+        aux_mask_logits_per_frame = None
         prev_output_queries = None
         for t in range(num_frames):
             frame_out = self.forward_frame(
-                projected[:, t], patch_h, patch_w, prev_output_queries
+                projected[:, t], patch_h, patch_w, prev_output_queries, attn_mask_probs=attn_mask_probs
             )
             class_logits_per_frame.append(frame_out["class_logits"])
             mask_logits_per_frame.append(frame_out["mask_logits"])
             prev_output_queries = frame_out["output_queries"]
 
+            if frame_out["aux_outputs"]:
+                if aux_class_logits_per_frame is None:
+                    num_aux = len(frame_out["aux_outputs"])
+                    aux_class_logits_per_frame = [[] for _ in range(num_aux)]
+                    aux_mask_logits_per_frame = [[] for _ in range(num_aux)]
+                for i, aux in enumerate(frame_out["aux_outputs"]):
+                    aux_class_logits_per_frame[i].append(aux["class_logits"])
+                    aux_mask_logits_per_frame[i].append(aux["mask_logits"])
+
+        aux_outputs = []
+        if aux_class_logits_per_frame is not None:
+            for class_logits_list, mask_logits_list in zip(aux_class_logits_per_frame, aux_mask_logits_per_frame):
+                aux_outputs.append({
+                    "class_logits": torch.stack(class_logits_list, dim=1),
+                    "mask_logits": torch.stack(mask_logits_list, dim=1),
+                })
+
         return {
             "class_logits": torch.stack(class_logits_per_frame, dim=1),
             "mask_logits": torch.stack(mask_logits_per_frame, dim=1),
+            "aux_outputs": aux_outputs,
         }
+

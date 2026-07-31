@@ -53,11 +53,20 @@ class CriterionConfig:
     loss_ce_weight: float  # Relative weight of the classification CE loss in the total training loss (1.0).
     loss_mask_weight: float  # Relative weight of the point-sampled mask BCE loss (1.0).
     loss_dice_weight: float  # Relative weight of the point-sampled mask dice loss (1.0).
+    aux_loss_weight: float  # Relative weight applied to EVERY loss term (loss_ce/loss_mask/loss_dice) for EVERY intermediate L2 block's deep-supervision prediction (1.0, matches the final layer's own weights -- Mask2Former/EoMT convention). Only used while mask annealing is enabled (see MaskAnnealingConfig) -- QueryHead produces no aux_outputs once every block's P_mask has decayed to 0.
     eos_coef: float  # Classification loss weight for the no-object class (0.1, VidEoMT/DETR-family default) -- down-weights the very common "no object" case so it doesn't dominate the CE loss.
     losses: list[str]  # Which loss terms to compute: subset of {"labels", "masks"} (both, by default).
     num_points: int  # Points sampled per mask for the point-sampled BCE/dice losses (12544, same convention as MatcherConfig.num_points but a separate knob since they're conceptually independent).
     oversample_ratio: float  # Uncertainty-guided sampling: how many candidate points to oversample before keeping the most uncertain ones (3.0 = 3x num_points candidates, VidEoMT default).
     importance_sample_ratio: float  # Fraction of the final num_points that come from the most-uncertain candidates vs. fresh random points (0.75, VidEoMT default).
+
+
+@dataclasses.dataclass
+class MaskAnnealingConfig:
+    enabled: bool  # Whether to use EoMT-style masked attention + deep supervision in QueryHead's L2 blocks at all (True). False reproduces the pre-annealing behavior exactly (plain self-attention, no aux_outputs, no per-block mask-head calls).
+    poly_power: float  # Polynomial decay power for each block's P_mask schedule (0.9, matches VidEoMT/EoMT's AttentionMaskAnnealingHook).
+    start_iters: list[int]  # Per-L2-block iteration at which that block's P_mask begins decaying from 1.0 (len must equal model.l2_depth). Staggered increasing so EARLIER blocks start (and finish) annealing first, per EoMT's "decaying starting from early blocks" schedule -- see the mask-annealing design notes in memory.
+    end_iters: list[int]  # Per-L2-block iteration at which that block's P_mask reaches 0.0 (masking fully retired for that block). len must equal model.l2_depth; must be >= the corresponding start_iters entry.
 
 
 @dataclasses.dataclass
@@ -98,6 +107,7 @@ class QueryTrackerConfig:
     data: DataConfig
     matcher: MatcherConfig
     criterion: CriterionConfig
+    mask_annealing: MaskAnnealingConfig
     optim: OptimConfig
     train: TrainConfig
     eval: EvalConfig
@@ -111,6 +121,7 @@ def load_config(path: str = _DEFAULT_CONFIG_PATH) -> QueryTrackerConfig:
         data=DataConfig(**raw["data"]),
         matcher=MatcherConfig(**raw["matcher"]),
         criterion=CriterionConfig(**raw["criterion"]),
+        mask_annealing=MaskAnnealingConfig(**raw["mask_annealing"]),
         optim=OptimConfig(**raw["optim"]),
         train=TrainConfig(**raw["train"]),
         eval=EvalConfig(**raw["eval"]),
@@ -118,3 +129,4 @@ def load_config(path: str = _DEFAULT_CONFIG_PATH) -> QueryTrackerConfig:
 
 
 CONFIG = load_config(os.environ.get("QUERY_TRACKER_CONFIG", _DEFAULT_CONFIG_PATH))
+

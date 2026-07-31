@@ -80,7 +80,20 @@ def _resize_masks(frame_masks, crop_box, target_h, target_w):
 
 
 def _decode_segmentation(segm, height, width):
-    """Decode one frame's segmentation (RLE dict or polygons) to a (H, W) uint8 mask."""
+    """Decode one frame's segmentation (RLE dict or polygons) to a (height,
+    width) uint8 mask, where (height, width) is the ACTUAL target frame
+    size (e.g. the real saved image's dimensions), not necessarily whatever
+    the annotation's own encoded size is.
+
+    For an already-RLE dict, `mask_util.decode` decodes at the RLE's own
+    embedded `size` field, ignoring the `height`/`width` passed in here --
+    if that native size doesn't match the requested (height, width) (seen in
+    practice: annotations encoded against a pre-downscale resolution, e.g.
+    1408x1408, while the saved frame JPEGs were later downscaled to 512x512
+    without updating the annotations), the decoded mask is resized to match.
+    Polygon segmentations don't have this problem since `frPyObjects` builds
+    the RLE directly at the requested (height, width).
+    """
     if segm is None or segm == []:
         return np.zeros((height, width), dtype=np.uint8)
 
@@ -89,7 +102,13 @@ def _decode_segmentation(segm, height, width):
         rle = segm
         if isinstance(rle["counts"], list):
             rle = mask_util.frPyObjects(rle, height, width)
-        return mask_util.decode(rle).astype(np.uint8)
+        mask = mask_util.decode(rle).astype(np.uint8)
+        native_h, native_w = mask.shape[:2]
+        if (native_h, native_w) != (height, width):
+            mask = np.asarray(
+                Image.fromarray(mask).resize((width, height), Image.Resampling.NEAREST)
+            )
+        return mask
 
     # Polygon list: [[x1, y1, x2, y2, ...], ...]. Keep only valid polygons.
     polys = [p for p in segm if len(p) >= 6 and len(p) % 2 == 0]
@@ -165,8 +184,20 @@ class YTVISDataset(torch.utils.data.Dataset):
 
     def __getitem__(self, i):
         video, annos = self.videos[i]
-        H, W = video["height"], video["width"]
         idxs = sample_frame_indices(video["length"], self.num_frames, self.is_train)
+
+        # Use the ACTUAL saved image's dimensions, not video["height"]/["width"]
+        # from the JSON -- seen in practice, these can disagree (e.g. annotations
+        # encoded against a pre-downscale resolution like 1408x1408, while the
+        # saved frame JPEGs were later downscaled to 512x512 without updating
+        # the JSON's video-level height/width). Trusting the real image file
+        # keeps crop_box/target_h/target_w consistent with what's actually
+        # loaded below, and _decode_segmentation independently resizes each
+        # mask to match this same real size regardless of what resolution the
+        # segmentation itself was encoded at.
+        first_frame_path = os.path.join(self.image_root, video["file_names"][idxs[0]])
+        with Image.open(first_frame_path) as first_frame:
+            W, H = first_frame.size
 
         # Crop/resize is identical for every frame in a clip (same source H, W),
         # so compute the crop box and target shape once and reuse it.
@@ -189,7 +220,7 @@ class YTVISDataset(torch.utils.data.Dataset):
             images.append(torch.from_numpy(img).permute(2, 0, 1))
         images = torch.stack(images, dim=0)  # (T, 3, target_h, target_w)
 
-        # --- Decode masks at native res, then crop/resize to match frames ---
+        # --- Decode masks at the real (H, W), then crop/resize to match frames ---
         masks_per_instance = []
         for ann in annos:
             segs = ann["segmentations"]
