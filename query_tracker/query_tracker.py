@@ -78,14 +78,15 @@ def _load_aggregator_weights(aggregator: Aggregator, checkpoint_path: str) -> No
 def load_query_head_warmstart(query_head: QueryHead, checkpoint_path: str) -> None:
     """Warm-starts QueryHead from a trimmed VidEoMT checkpoint containing
     only the submodules that structurally match ours: `blocks.*` (the L2
-    transformer blocks), `q.weight`, `query_updater.*`, `mask_head.*`, and
-    `upscale.*`.
+    transformer blocks), `q.weight`, `query_updater.*`, `mask_head.*`,
+    `upscale.*`, and `norm.*` (the query-stream LayerNorm applied after each
+    L2 block -- see QueryHead.__init__'s docstring on `self.norm` for why
+    this is load-bearing, not decorative: it's what keeps output_queries'
+    scale bounded across fuse_queries' frame-to-frame recurrence).
 
-    Two kinds of checkpoint keys are expected to NOT apply and are skipped
-    (with a warning, not an error -- this is the known, expected shape of
-    this partial warm-start, not a sign of a wrong/corrupted file):
-      - `norm.weight`/`norm.bias`: VidEoMT's own trailing backbone norm, no
-        counterpart here (our L2 blocks feed class_head/mask_head directly).
+    One kind of checkpoint key is expected to NOT apply and is skipped (with
+    a warning, not an error -- this is the known, expected shape of this
+    partial warm-start, not a sign of a wrong/corrupted file):
       - `class_head.weight`/`.bias`: shape mismatch. VidEoMT's checkpoint has
         41 output classes (its full category set); ours has
         `CONFIG.model.num_classes` (2 = 1 real class + no-object, per this

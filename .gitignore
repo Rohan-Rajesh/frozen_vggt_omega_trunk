@@ -20,3 +20,6 @@ skyseg.onnx.tmp
 vggt_results/
 slurm_out/
 .gradio/
+train_out/
+train_out_archive/
+diag_out/

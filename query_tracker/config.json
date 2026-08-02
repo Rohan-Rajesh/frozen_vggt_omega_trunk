@@ -15,18 +15,20 @@
     "num_workers": 4
   },
   "matcher": {
-    "cost_class": 5.0,
-    "cost_mask": 1.0,
+    "cost_class": 1.0,
+    "cost_mask": 20.0,
     "cost_dice": 1.0,
     "num_points": 12544
   },
   "criterion": {
     "num_classes": 1,
     "loss_ce_weight": 1.0,
-    "loss_mask_weight": 1.0,
+    "loss_mask_weight": 20.0,
     "loss_dice_weight": 1.0,
     "aux_loss_weight": 1.0,
-    "eos_coef": 0.1,
+    "eos_coef": 0.05,
+    "logit_norm_temperature": 1.0,
+    "focal_gamma": 2.0,
     "losses": ["labels", "masks"],
     "num_points": 12544,
     "oversample_ratio": 3.0,

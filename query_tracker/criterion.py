@@ -28,6 +28,35 @@ Adapted for this codebase (see the VidEoMT integration notes in memory):
   predictions are supervised against whichever GT track the final layer
   matched that query to, since re-running Hungarian matching per layer would
   let different layers disagree on which query represents which track.
+- class_logits are LogitNorm'd (Wei et al., ICML 2022) before loss_ce's CE
+  call: logits are rescaled to a fixed norm (CONFIG.criterion.
+  logit_norm_temperature) rather than used raw. Added after real training
+  runs showed a query with IoU=0.95 against its matched GT track (i.e.
+  genuinely the right query, correctly localized -- confirmed via
+  query_tracker/train.py's _matcher_quality_stats matcher-quality
+  diagnostic) still had real_class_prob=0.0000, with class_logits magnitudes
+  in the tens (e.g. [-11.5, 11.2]) and near-zero class_head gradient --
+  classic logit-magnitude saturation (Wei et al.'s central finding: softmax
+  CE has no mechanism bounding logit magnitude, so it keeps growing even
+  once accuracy has stopped improving, eventually saturating softmax into a
+  gradient-dead regime). LogitNorm decouples logit DIRECTION (what CE should
+  train) from MAGNITUDE (what was growing unboundedly and unhelpfully) by
+  normalizing before the softmax, without changing loss_ce's normalizer
+  contract at all -- see loss_labels.
+- loss_ce is FOCAL loss (Lin et al., RetinaNet) on top of the LogitNorm'd
+  logits, not plain eos_coef-weighted CE. Added after LogitNorm alone (which
+  fixes SATURATION -- exact-zero gradient from saturated softmax) was
+  confirmed insufficient: a later real training run (iter 15220, after mask
+  annealing had fully retired) still showed a well-matched query (IoU=0.83)
+  getting only real_class_prob=0.0745 with UNSATURATED (small, bounded)
+  logits -- i.e. the remaining collapse pressure is the ~150:1 raw
+  no-object:real-class query imbalance itself, not saturation, which
+  LogitNorm has no mechanism to address (it only bounds magnitude, it
+  doesn't reweight the loss by class frequency or prediction confidence).
+  Focal loss's (1-p_t)^gamma factor down-weights whichever examples the
+  model is ALREADY confident about (correct or not), adapting during
+  training rather than using one fixed eos_coef weight throughout. See the
+  class-collapse investigation in memory.
 """
 
 import torch
@@ -86,6 +115,68 @@ def sigmoid_ce_loss(inputs: torch.Tensor, targets: torch.Tensor, num_masks: floa
     return loss.mean(1).sum() / num_masks
 
 
+def logit_norm(logits: torch.Tensor, temperature: float, eps: float = 1e-7) -> torch.Tensor:
+    """Wei et al. (ICML 2022), "Mitigating Neural Network Overconfidence with
+    Logit Normalization": rescales `logits` (..., C) to a fixed norm before
+    softmax/CE, as `logits / (||logits||_2 * temperature)`. Decouples logit
+    DIRECTION (which CE should be free to optimize -- it's what determines
+    the predicted class) from MAGNITUDE (which plain softmax CE has no
+    mechanism to bound: it keeps growing logit magnitude even after
+    accuracy stops improving, eventually saturating softmax into a
+    near-zero-gradient regime -- see module docstring for the concrete
+    symptom this was added to fix). `temperature` sets the fixed norm's
+    effective scale (smaller temperature -> larger effective logit
+    magnitude after normalization -> sharper softmax); `eps` avoids
+    division by zero for an all-zero logit vector (only possible at/near
+    init before any bias has been learned)."""
+    norm = logits.norm(p=2, dim=-1, keepdim=True)
+    return logits / (norm * temperature + eps)
+
+
+def focal_ce_loss(
+    logits: torch.Tensor,
+    target_classes: torch.Tensor,
+    eos_coef: float,
+    num_classes: int,
+    gamma: float,
+) -> torch.Tensor:
+    """Multi-class focal loss (Lin et al., "Focal Loss for Dense Object
+    Detection"), generalizing eos_coef-weighted CE: per-element loss is
+    `-alpha_t * (1 - p_t)^gamma * log(p_t)`, where p_t is the model's own
+    softmax probability for the TARGET class (computed from the ALREADY
+    LogitNorm'd logits this is called on -- see loss_labels). The
+    `(1 - p_t)^gamma` factor down-weights whichever examples the model is
+    already confident about (correct or not) -- as class_head drifts toward
+    confidently predicting no-object everywhere, the (very easy, very
+    confident) no-object examples' gradient contribution shrinks
+    automatically, leaving relatively more weight on the rare, still-hard
+    real-class examples. eos_coef-weighted plain CE has no such adaptivity: a
+    fixed per-class weight can't respond to how far collapse has already
+    progressed (see module docstring).
+
+    logits: (N, C) class logits (C = num_classes + 1, no-object last).
+    target_classes: (N,) int64 target class indices.
+    eos_coef: alpha_t for the no-object class (last index); 1.0 for every
+        real class, matching eos_coef-weighted CE's own empty_weight scheme
+        (kept as the ONLY static class weighting; gamma handles the rest).
+    gamma: focusing parameter (CONFIG.criterion.focal_gamma).
+
+    Returns (N,) per-element loss (NOT reduced/normalized -- the caller
+    divides by its own accumulation-window-wide normalizer; see
+    loss_labels/ce_normalizer_for).
+    """
+    log_probs = F.log_softmax(logits, dim=-1)
+    target_log_prob = log_probs.gather(-1, target_classes.unsqueeze(-1)).squeeze(-1)  # (N,)
+    p_t = target_log_prob.exp()
+
+    alpha_t = torch.where(
+        target_classes == num_classes,
+        torch.full_like(target_log_prob, eos_coef),
+        torch.ones_like(target_log_prob),
+    )
+    return -alpha_t * (1.0 - p_t).pow(gamma) * target_log_prob
+
+
 class VideoSetCriterion(nn.Module):
     """Computes classification CE + mask BCE + mask dice losses.
 
@@ -101,6 +192,8 @@ class VideoSetCriterion(nn.Module):
         num_classes: int = CONFIG.criterion.num_classes,
         weight_dict: dict[str, float] | None = None,
         eos_coef: float = CONFIG.criterion.eos_coef,
+        logit_norm_temperature: float = CONFIG.criterion.logit_norm_temperature,
+        focal_gamma: float = CONFIG.criterion.focal_gamma,
         losses: list[str] | None = None,
         num_points: int = CONFIG.criterion.num_points,
         oversample_ratio: float = CONFIG.criterion.oversample_ratio,
@@ -124,7 +217,13 @@ class VideoSetCriterion(nn.Module):
                 l2_depth - 1; see query_head.py's run_l2_blocks). Only used
                 to build the default weight_dict; ignored if weight_dict is
                 passed explicitly.
-            eos_coef: classification weight for the no-object class.
+            eos_coef: static alpha_t weight for the no-object class in focal
+                loss (see focal_ce_loss/module docstring -- loss_ce is focal
+                loss on LogitNorm'd logits, not plain eos_coef-weighted CE).
+            logit_norm_temperature: LogitNorm's temperature (see logit_norm/
+                module docstring) -- class_logits are rescaled to a fixed
+                norm before loss_ce's focal-loss call.
+            focal_gamma: focal loss's focusing parameter (see focal_ce_loss).
             losses: subset of {"labels", "masks"} to compute. Defaults to
                 CONFIG.criterion.losses.
         """
@@ -133,11 +232,9 @@ class VideoSetCriterion(nn.Module):
         self.matcher = matcher
         self.weight_dict = weight_dict if weight_dict is not None else default_weight_dict(num_aux_layers)
         self.eos_coef = eos_coef
+        self.logit_norm_temperature = logit_norm_temperature
+        self.focal_gamma = focal_gamma
         self.losses = losses if losses is not None else list(CONFIG.criterion.losses)
-
-        empty_weight = torch.ones(self.num_classes + 1)
-        empty_weight[-1] = self.eos_coef
-        self.register_buffer("empty_weight", empty_weight)
 
         self.num_points = num_points
         self.oversample_ratio = oversample_ratio
@@ -151,28 +248,37 @@ class VideoSetCriterion(nn.Module):
         num_masks: float,
         ce_normalizer: float | None = None,
     ) -> dict[str, torch.Tensor]:
-        """Classification loss (CE over num_classes + 1, no-object included).
+        """Classification loss: FOCAL loss (see focal_ce_loss) over
+        num_classes + 1 (no-object included), computed on LogitNorm'd logits
+        (see logit_norm/module docstring) -- LogitNorm bounds magnitude
+        (prevents saturation), focal loss reweights by class/confidence
+        (addresses the imbalance pressure itself); see module docstring for
+        why both are needed together.
 
         targets[i]["labels"]: (num_gts,) int64. outputs["class_logits"]:
         (B, T, num_queries, num_classes + 1) -- every frame of a matched
         query is supervised with its track's (fixed) class label.
 
-        Computed as sum(weight[target] * per-element CE) / ce_normalizer,
-        NOT F.cross_entropy's built-in weighted-mean reduction. The built-in
-        reduction divides by sum(weight[target]) *within that single call* --
-        under gradient accumulation, different videos have different label
-        compositions (no-object vs. real-class counts), so that per-call
-        denominator varies video to video, and per-video means do NOT sum to
-        the same gradient a single joint-batch weighted mean would produce
-        (verified empirically: this was a real, reproducible mismatch, not
-        just the mask losses' num_masks issue). ce_normalizer plays the same
-        role as num_masks does for loss_mask/loss_dice: pass the
-        accumulation-window-wide sum(weight[target]) total explicitly under
-        accumulation (see query_tracker/train.py); defaults to this call's
-        own sum(weight[target]) otherwise.
+        Computed as sum(per-element focal loss) / ce_normalizer, where
+        ce_normalizer is a plain ELEMENT COUNT (num_frames * num_queries per
+        clip), NOT a class-weighted sum: focal loss's per-element weight
+        (alpha_t * (1-p_t)^gamma) depends on the model's OWN predicted
+        probability, which only exists after a forward pass. That breaks the
+        "compute the window-wide normalizer with zero forward passes, before
+        any video in the accumulation window has even run" property the
+        two-pass accumulation scheme (see query_tracker/train.py) depends on
+        for cross-video/cross-rank normalization. A plain element count has
+        no such dependency (identical to num_masks' role for loss_mask/
+        loss_dice -- a prediction-independent normalizer, just count-based
+        rather than weighted-sum-based), so it's exposed via
+        ce_normalizer_for exactly the same way as before, just with a
+        different (simpler, prediction-independent) formula. ce_normalizer
+        defaults to this call's own num_frames*num_queries*batch_size
+        otherwise.
         """
         assert "class_logits" in outputs
         src_logits = outputs["class_logits"].float()  # (B, T, Q, C)
+        src_logits = logit_norm(src_logits, self.logit_norm_temperature)
         batch_size, num_frames, num_queries, num_classes = src_logits.shape
 
         target_classes = torch.full(
@@ -191,19 +297,19 @@ class VideoSetCriterion(nn.Module):
         # Broadcast the (fixed per clip) target class to every frame.
         target_classes = target_classes.unsqueeze(1).expand(batch_size, num_frames, num_queries)
 
-        per_element_ce = F.cross_entropy(
-            src_logits.reshape(batch_size * num_frames, num_queries, num_classes).transpose(1, 2),
-            target_classes.reshape(batch_size * num_frames, num_queries),
-            self.empty_weight,
-            reduction="none",
-        )  # (B*T, Q)
-        element_weight = self.empty_weight[target_classes.reshape(batch_size * num_frames, num_queries)]
+        per_element_focal = focal_ce_loss(
+            src_logits.reshape(batch_size * num_frames * num_queries, num_classes),
+            target_classes.reshape(batch_size * num_frames * num_queries),
+            eos_coef=self.eos_coef,
+            num_classes=self.num_classes,
+            gamma=self.focal_gamma,
+        )
 
         if ce_normalizer is None:
-            ce_normalizer = element_weight.sum().item()
+            ce_normalizer = float(batch_size * num_frames * num_queries)
         ce_normalizer = max(ce_normalizer, 1e-8)
 
-        loss_ce = per_element_ce.sum() / ce_normalizer
+        loss_ce = per_element_focal.sum() / ce_normalizer
         return {"loss_ce": loss_ce}
 
     def loss_masks(
@@ -256,24 +362,18 @@ class VideoSetCriterion(nn.Module):
         }
 
     def ce_normalizer_for(self, num_frames: int, num_queries: int, targets: list[dict]) -> float:
-        """sum(empty_weight[target_class]) that `loss_labels` would compute
-        for this (outputs shape, targets) combination -- computable with NO
-        model forward pass, since it depends only on (num_frames,
-        num_queries, num_gts per clip, eos_coef), not on which specific
-        queries end up matched or on any prediction content (verified: two
-        different matched-index sets with the same num_gts give the same
-        sum). Exposed so callers doing gradient accumulation (see
-        query_tracker/train.py) can compute one window-wide total across
-        several clips before any forward pass, the same way num_masks is
-        computed -- see loss_labels' docstring for why this must be shared
-        across an accumulation window rather than recomputed per clip.
+        """Plain element count (num_frames * num_queries per clip, summed
+        over `targets`) that `loss_labels` normalizes its focal-loss sum by
+        -- computable with NO model forward pass and independent of
+        num_gts/eos_coef (focal loss's per-element weight depends on the
+        model's own predicted probability, which only exists after a
+        forward pass -- see loss_labels' docstring for why a plain count is
+        used instead of a class-weighted sum). Exposed so callers doing
+        gradient accumulation (see query_tracker/train.py) can compute one
+        window-wide total across several clips before any forward pass, the
+        same way num_masks is computed.
         """
-        total = 0.0
-        for t in targets:
-            num_matched = min(num_queries, len(t["labels"]))
-            num_unmatched = num_queries - num_matched
-            total += num_frames * (num_matched * 1.0 + num_unmatched * self.eos_coef)
-        return total
+        return float(num_frames * num_queries * len(targets))
 
     def get_loss(
         self,
@@ -372,6 +472,8 @@ class VideoSetCriterion(nn.Module):
             f"weight_dict: {self.weight_dict}",
             f"num_classes: {self.num_classes}",
             f"eos_coef: {self.eos_coef}",
+            f"logit_norm_temperature: {self.logit_norm_temperature}",
+            f"focal_gamma: {self.focal_gamma}",
             f"num_points: {self.num_points}",
             f"oversample_ratio: {self.oversample_ratio}",
             f"importance_sample_ratio: {self.importance_sample_ratio}",

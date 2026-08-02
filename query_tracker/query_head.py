@@ -50,6 +50,25 @@ class QueryHead(nn.Module):
 
         self.blocks = build_l2_blocks(dim=query_dim, num_heads=num_heads, depth=l2_depth)
 
+        # Normalizes each block's query output before it's used for
+        # class/mask prediction AND before it re-enters fuse_queries next
+        # frame. Matches VidEoMT's checkpoint key exactly ("norm.weight"/
+        # "norm.bias") -- previously treated as an inert trailing backbone
+        # norm with no counterpart here and skipped on warm-start (see
+        # load_query_head_warmstart in query_tracker.py), which was wrong:
+        # timm's Block is pre-LN (LayerNorm only on each sub-layer's INPUT,
+        # never on the residual stream itself), so with no norm anywhere on
+        # the query stream, `query_updater(output_queries) + Q^lrn` in
+        # fuse_queries compounds output_queries' scale multiplicatively every
+        # frame with nothing to pull it back down -- confirmed via a live
+        # 4-GPU run where output_queries' norm grew ~30x (553 -> 16172) over
+        # 9460 iterations, pinning class_logits into softmax's saturated
+        # region (all probabilities exactly 0.0/1.0 in float, zero gradient)
+        # well before class_head's own weights had actually learned a
+        # no-object shortcut. See the class-collapse investigation in
+        # memory.
+        self.norm = nn.LayerNorm(query_dim, eps=1e-6)
+
         self.class_head = nn.Linear(query_dim, num_classes, bias=True)
         self.mask_head = nn.Sequential(
             nn.Linear(query_dim, query_dim, bias=True),
@@ -132,7 +151,17 @@ class QueryHead(nn.Module):
 
             x = torch.cat([queries, patch_tokens], dim=1)
             x = block_forward_with_attn_mask(block, x, attn_mask)
-            queries = x[:, :num_queries]
+            # Normalize the query slice of each block's output -- timm's
+            # Block is pre-LN (LayerNorm only on each sub-layer's INPUT, see
+            # layers.py/block_forward_with_attn_mask), so the residual stream
+            # itself is otherwise never rescaled. Since these queries get fed
+            # straight into fuse_queries next FRAME via query_updater (a bare
+            # Linear with no norm of its own), an unnormalized stream
+            # compounds in scale every block AND every frame with nothing to
+            # pull it back down -- see self.norm's docstring in __init__ for
+            # the full mechanism and the live-run evidence that motivated
+            # this fix.
+            queries = self.norm(x[:, :num_queries])
 
             block_query_outputs.append(queries)
             gating_mask_logits = self.predict_mask_logits(queries, patch_tokens)
