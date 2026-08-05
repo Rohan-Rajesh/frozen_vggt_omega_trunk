@@ -23,8 +23,7 @@ ytvis_dataloader.build_dataloader's args by hand.
 Pass `query_head_checkpoint_path` to warm-start QueryHead's L2 blocks,
 queries, query_updater, mask_head, and upscale stages from a trimmed VidEoMT
 checkpoint (see `load_query_head_warmstart`'s docstring for exactly which
-keys transfer and which are intentionally skipped -- e.g. class_head, whose
-shape differs since VidEoMT's checkpoint has a different class count).
+keys transfer).
 """
 
 import os
@@ -84,19 +83,14 @@ def load_query_head_warmstart(query_head: QueryHead, checkpoint_path: str) -> No
     this is load-bearing, not decorative: it's what keeps output_queries'
     scale bounded across fuse_queries' frame-to-frame recurrence).
 
-    One kind of checkpoint key is expected to NOT apply and is skipped (with
-    a warning, not an error -- this is the known, expected shape of this
-    partial warm-start, not a sign of a wrong/corrupted file):
-      - `class_head.weight`/`.bias`: shape mismatch. VidEoMT's checkpoint has
-        41 output classes (its full category set); ours has
-        `CONFIG.model.num_classes` (2 = 1 real class + no-object, per this
-        project's single-class setup) -- copying a (41, 1024) tensor into a
-        (2, 1024) parameter is not meaningful, so class_head keeps its own
-        (randomly initialized) weights regardless of what's in the checkpoint.
+    VidEoMT's checkpoint also contains `class_head.weight`/`.bias`, which is
+    skipped (no matching QueryHead parameter -- this model has no
+    class_head, see query_head.py's module docstring) with a warning, not an
+    error.
 
     `projection.*` has no counterpart in the checkpoint at all (VidEoMT has
     no equivalent of the 2048->1024 adapter this repo needs) and is left
-    untouched, same as `class_head`.
+    untouched.
 
     Accepts either a bare state_dict or a wrapper dict with the actual
     state_dict under a "model"/"state_dict"/"model_state_dict" key (common
@@ -158,7 +152,6 @@ class QueryTracker(nn.Module):
         query_dim: int = CONFIG.model.query_dim,
         query_num_heads: int = CONFIG.model.query_num_heads,
         num_queries: int = CONFIG.model.num_queries,
-        num_classes: int = CONFIG.model.num_classes,
         l2_depth: int = CONFIG.model.l2_depth,
         query_head_checkpoint_path: str | None = None,
     ) -> None:
@@ -176,7 +169,6 @@ class QueryTracker(nn.Module):
             vggt_dim=2 * embed_dim,
             query_dim=query_dim,
             num_queries=num_queries,
-            num_classes=num_classes,
             l2_depth=l2_depth,
             num_heads=query_num_heads,
         )
@@ -209,7 +201,6 @@ class QueryTracker(nn.Module):
 
         Returns dict with:
           "patch_tokens": (B, T, N, 2*embed_dim), camera/register tokens stripped.
-          "class_logits": (B, T, num_queries, num_classes).
           "mask_logits":  (B, T, num_queries, H_up, W_up).
           "aux_outputs":  list of per-L2-block dicts (see QueryHead.forward),
                           empty unless attn_mask_probs is not None.

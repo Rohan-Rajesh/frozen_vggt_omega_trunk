@@ -5,20 +5,28 @@ train_net_video.py setup:
 - AdamW, base_lr=1e-4, weight_decay=0.05, PyTorch-default betas/eps.
 - Effective batch size 8 videos, max_iters=60000.
 - Layer-wise LR decay (LLRD=0.6) on the aggregator ("backbone") only.
-  Non-backbone params (QueryHead's q, query_updater, L2 blocks, class_head,
-  mask_head, upscale, projection) all get the flat base_lr.
+  Non-backbone params (QueryHead's q, query_updater, L2 blocks, mask_head,
+  upscale, projection) all get the flat base_lr.
 - TwoStageWarmupPolySchedule: non-backbone params warm up linearly over
   steps [0, 500] then poly-decay (power 0.9); backbone params are frozen
   (lr=0) for steps [0, 500], warm up linearly over [500, 1500], then
   poly-decay for the remainder.
 
+No class_head. Earlier versions of this file split class_head into its own
+param group with a much stronger dedicated weight_decay, to fight class_head
+weight/logit magnitude growing unboundedly. class_head was removed from the
+model entirely instead (see query_head.py's and criterion.py's module
+docstrings for the full collapse investigation) -- there is no classifier
+left to regularize, so that param group and CONFIG.optim.
+class_head_weight_decay are both gone.
+
 IMPORTANT -- current scope: the aggregator is frozen by default in
 QueryTracker (requires_grad=False) and is being kept that way for now, so
 `get_llrd_param_groups` always yields zero backbone param groups today --
 LLRD and the backbone half of the two-stage schedule are both inert. All of
-QueryHead (queries, query_updater, the 4 L2 blocks, class_head, mask_head,
-upscale, projection) falls into the single non-backbone group and trains at
-flat base_lr with the [0, 500]-step warmup + poly decay.
+QueryHead (queries, query_updater, the 4 L2 blocks, mask_head, upscale,
+projection) falls into the single non-backbone group and trains at flat
+base_lr with the [0, 500]-step warmup + poly decay.
 
 Note this is a deliberate deviation from VidEoMT's original scheme, where L2
 is the backbone ViT's own last 4 layers (so it *would* get an LLRD-scaled
@@ -198,3 +206,4 @@ def build_scheduler(
     return TwoStageWarmupPolySchedule(
         optimizer, max_iters=max_iters, warmup_steps=warmup_steps, poly_power=poly_power
     )
+

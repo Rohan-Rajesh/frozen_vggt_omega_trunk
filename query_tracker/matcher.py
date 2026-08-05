@@ -1,7 +1,7 @@
 """
 Hungarian matcher, ported from VidEoMT's VideoHungarianMatcher.
 
-Two deliberate deviations from the original:
+Three deliberate deviations from the original:
 
 1. No detectron2 dependency (this repo has none, see ytvis_dataloader.py's
    docstring). `point_sample` is reimplemented directly with
@@ -15,6 +15,10 @@ Two deliberate deviations from the original:
    the single frame where a GT track first appears -- every later frame
    reuses that frame's matched query index instead of re-matching. So masks
    here are (N, H, W): one frame, no T axis.
+
+3. No classification cost. There is no class_head/pred_logits in this model
+   at all (see query_head.py's module docstring) -- matching cost is
+   cost_mask + cost_dice only.
 """
 
 import torch
@@ -60,49 +64,33 @@ class FrameHungarianMatcher(nn.Module):
 
     def __init__(
         self,
-        cost_class: float = CONFIG.matcher.cost_class,
         cost_mask: float = CONFIG.matcher.cost_mask,
         cost_dice: float = CONFIG.matcher.cost_dice,
         num_points: int = CONFIG.matcher.num_points,
     ):
         super().__init__()
-        self.cost_class = cost_class
         self.cost_mask = cost_mask
         self.cost_dice = cost_dice
-        assert cost_class != 0 or cost_mask != 0 or cost_dice != 0, "all costs cant be 0"
+        assert cost_mask != 0 or cost_dice != 0, "all costs cant be 0"
         self.num_points = num_points
 
     @torch.no_grad()
     def forward(self, outputs: dict, targets: list[dict]) -> list[tuple[torch.Tensor, torch.Tensor]]:
         """
         Args:
-            outputs: dict with
-                "pred_logits": (B, num_queries, num_classes)
-                "pred_masks":  (B, num_queries, H, W)
+            outputs: dict with "pred_masks": (B, num_queries, H, W)
             targets: list of length B, each a dict with
-                "labels": (num_gts,) int64 class labels
-                "masks":  (num_gts, H, W) float/bool masks, same (H, W) as pred_masks
+                "masks": (num_gts, H, W) float/bool masks, same (H, W) as pred_masks
 
         Returns:
             List of length B of (index_i, index_j) int64 tensors: index_i
             selects predicted queries, index_j selects matched targets, with
             len(index_i) == len(index_j) == min(num_queries, num_gts).
         """
-        batch_size, num_queries = outputs["pred_logits"].shape[:2]
+        batch_size, num_queries = outputs["pred_masks"].shape[:2]
         indices = []
 
         for b in range(batch_size):
-            out_prob = outputs["pred_logits"][b].softmax(-1)  # (num_queries, num_classes)
-            tgt_ids = targets[b]["labels"].to(torch.int64)
-
-            valid_mask = (tgt_ids >= 0) & (tgt_ids < out_prob.shape[-1])
-            safe_tgt_ids = tgt_ids.clone()
-            safe_tgt_ids[~valid_mask] = 0
-
-            cost_class = -out_prob[:, safe_tgt_ids]
-            if (~valid_mask).any():
-                cost_class[:, ~valid_mask] = 0.0
-
             out_mask = outputs["pred_masks"][b]  # (num_queries, H, W)
             tgt_mask = targets[b]["masks"].to(out_mask)  # (num_gts, H, W)
 
@@ -123,7 +111,7 @@ class FrameHungarianMatcher(nn.Module):
                 cost_mask = batch_sigmoid_ce_loss(out_mask, tgt_mask)
                 cost_dice = batch_dice_loss(out_mask, tgt_mask)
 
-            C = self.cost_mask * cost_mask + self.cost_class * cost_class + self.cost_dice * cost_dice
+            C = self.cost_mask * cost_mask + self.cost_dice * cost_dice
             C = C.reshape(num_queries, -1).cpu()
 
             indices.append(linear_sum_assignment(C))
@@ -135,9 +123,9 @@ class FrameHungarianMatcher(nn.Module):
     def __repr__(self, _repr_indent: int = 4) -> str:
         head = "Matcher " + self.__class__.__name__
         body = [
-            f"cost_class: {self.cost_class}",
             f"cost_mask: {self.cost_mask}",
             f"cost_dice: {self.cost_dice}",
         ]
         lines = [head] + [" " * _repr_indent + line for line in body]
         return "\n".join(lines)
+

@@ -27,7 +27,6 @@ class QueryHead(nn.Module):
         vggt_dim: int = 2 * CONFIG.model.embed_dim,
         query_dim: int = CONFIG.model.query_dim,
         num_queries: int = CONFIG.model.num_queries,
-        num_classes: int = CONFIG.model.num_classes,
         l2_depth: int = CONFIG.model.l2_depth,
         num_heads: int = CONFIG.model.query_num_heads,
         num_upscale_stages: int = 2,
@@ -50,9 +49,9 @@ class QueryHead(nn.Module):
 
         self.blocks = build_l2_blocks(dim=query_dim, num_heads=num_heads, depth=l2_depth)
 
-        # Normalizes each block's query output before it's used for
-        # class/mask prediction AND before it re-enters fuse_queries next
-        # frame. Matches VidEoMT's checkpoint key exactly ("norm.weight"/
+        # Normalizes each block's query output before it's used for mask
+        # prediction AND before it re-enters fuse_queries next frame.
+        # Matches VidEoMT's checkpoint key exactly ("norm.weight"/
         # "norm.bias") -- previously treated as an inert trailing backbone
         # norm with no counterpart here and skipped on warm-start (see
         # load_query_head_warmstart in query_tracker.py), which was wrong:
@@ -62,14 +61,30 @@ class QueryHead(nn.Module):
         # fuse_queries compounds output_queries' scale multiplicatively every
         # frame with nothing to pull it back down -- confirmed via a live
         # 4-GPU run where output_queries' norm grew ~30x (553 -> 16172) over
-        # 9460 iterations, pinning class_logits into softmax's saturated
-        # region (all probabilities exactly 0.0/1.0 in float, zero gradient)
-        # well before class_head's own weights had actually learned a
-        # no-object shortcut. See the class-collapse investigation in
-        # memory.
+        # 9460 iterations. See the class-collapse investigation in memory.
         self.norm = nn.LayerNorm(query_dim, eps=1e-6)
 
-        self.class_head = nn.Linear(query_dim, num_classes, bias=True)
+        # No class_head. This model does binary object SELECTION, not
+        # multi-class recognition (see module docstring) -- every query's
+        # keep/discard decision is derived directly from its own predicted
+        # mask's confidence (see postprocess.py's mask_confidence_scores and
+        # consistent_matcher.py's cost_mask/cost_dice-only matching cost),
+        # not a learned classifier. A class_head (2-class softmax: real vs
+        # no-object) was tried and repeatedly, reproducibly collapsed to
+        # predicting no-object for every query regardless of input, across
+        # every loss-shape/regularization variant attempted (eos_coef
+        # sweeps, LogitNorm, focal loss, a dedicated stronger weight_decay on
+        # class_head alone) -- see criterion.py's and optim.py's module
+        # docstrings, and the class-collapse investigation in memory, for
+        # the full history. The root issue: under this task's severe
+        # (~150:1) no-object:real-class query imbalance, "always predict
+        # no-object" is the genuine loss-minimizing solution for a learned
+        # classifier trained on that distribution, so no amount of loss
+        # reweighting/regularization fixed it -- removing the classifier
+        # entirely (and deriving keep/discard from mask quality instead,
+        # which trained well and reliably throughout every run, IoU 0.75-
+        # 0.95 on matched queries) sidesteps the problem rather than
+        # continuing to fight it.
         self.mask_head = nn.Sequential(
             nn.Linear(query_dim, query_dim, bias=True),
             nn.GELU(),
@@ -131,7 +146,7 @@ class QueryHead(nn.Module):
         Returns dict with "output_queries" (B, num_queries, query_dim, final
         block's query output), "block_query_outputs" (list of (B,
         num_queries, query_dim), one per block INCLUDING the final one -- for
-        class_head deep supervision), and "aux_mask_logits" (list of (B,
+        mask deep supervision), and "aux_mask_logits" (list of (B,
         num_queries, N) patch-grid-resolution mask logits, one per block
         INCLUDING the final block, i.e. len == len(self.blocks) -- the caller
         uses the last entry as the final mask output's basis, and all entries
@@ -234,12 +249,11 @@ class QueryHead(nn.Module):
                 (see run_l2_blocks); None disables masking entirely.
 
         Returns:
-            dict with "class_logits" (B, num_queries, num_classes),
-            "mask_logits" (B, num_queries, H_up, W_up), "output_queries"
-            (B, num_queries, query_dim) to feed into the next frame, and
-            "aux_outputs" (list of dicts, one per L2 block INCLUDING the
-            final one, each with that block's own "class_logits" and
-            "mask_logits" at the SAME (H_up, W_up) resolution as the top-level
+            dict with "mask_logits" (B, num_queries, H_up, W_up),
+            "output_queries" (B, num_queries, query_dim) to feed into the
+            next frame, and "aux_outputs" (list of dicts, one per L2 block
+            INCLUDING the final one, each with that block's own "mask_logits"
+            at the SAME (H_up, W_up) resolution as the top-level
             "mask_logits" -- for mask-annealing's required deep supervision;
             see the mask-annealing design notes in memory).
         """
@@ -259,21 +273,18 @@ class QueryHead(nn.Module):
         # self.upscale receiving no gradient at all.
         upscaled_features = self.upscale_patch_tokens(patch_tokens, patch_h, patch_w)  # (B, D, H_up, W_up)
 
-        class_logits = self.class_head(output_queries)
         mask_logits = self._mask_logits_from_queries(output_queries, upscaled_features)
 
         # Each block's OWN query output (not the final block's) supervises
-        # its own aux class/mask prediction -- see run_l2_blocks' docstring.
+        # its own aux mask prediction -- see run_l2_blocks' docstring.
         aux_outputs = []
         if attn_mask_probs is not None:
             for block_queries in block_query_outputs[:-1]:
                 aux_outputs.append({
-                    "class_logits": self.class_head(block_queries),
                     "mask_logits": self._mask_logits_from_queries(block_queries, upscaled_features),
                 })
 
         return {
-            "class_logits": class_logits,
             "mask_logits": mask_logits,
             "output_queries": output_queries,
             "aux_outputs": aux_outputs,
@@ -306,48 +317,38 @@ class QueryHead(nn.Module):
                 forward_frame). None disables masking.
 
         Returns:
-            dict with "class_logits" (B, T, num_queries, num_classes) and
-            "mask_logits" (B, T, num_queries, H_up, W_up), stacked over frames
-            in temporal order, plus "aux_outputs" (list of dicts, one per L2
-            block excluding the final one, each with "class_logits"/
-            "mask_logits" of the SAME (B, T, ...) shape as the top-level
-            outputs -- for mask-annealing's deep supervision).
+            dict with "mask_logits" (B, T, num_queries, H_up, W_up), stacked
+            over frames in temporal order, plus "aux_outputs" (list of dicts,
+            one per L2 block excluding the final one, each with "mask_logits"
+            of the SAME (B, T, ...) shape as the top-level output -- for
+            mask-annealing's deep supervision).
         """
         batch_size, num_frames, _, _ = patch_tokens.shape
         projected = self.projection(patch_tokens)  # (B, T, N, query_dim)
 
-        class_logits_per_frame = []
         mask_logits_per_frame = []
-        aux_class_logits_per_frame = None
         aux_mask_logits_per_frame = None
         prev_output_queries = None
         for t in range(num_frames):
             frame_out = self.forward_frame(
                 projected[:, t], patch_h, patch_w, prev_output_queries, attn_mask_probs=attn_mask_probs
             )
-            class_logits_per_frame.append(frame_out["class_logits"])
             mask_logits_per_frame.append(frame_out["mask_logits"])
             prev_output_queries = frame_out["output_queries"]
 
             if frame_out["aux_outputs"]:
-                if aux_class_logits_per_frame is None:
+                if aux_mask_logits_per_frame is None:
                     num_aux = len(frame_out["aux_outputs"])
-                    aux_class_logits_per_frame = [[] for _ in range(num_aux)]
                     aux_mask_logits_per_frame = [[] for _ in range(num_aux)]
                 for i, aux in enumerate(frame_out["aux_outputs"]):
-                    aux_class_logits_per_frame[i].append(aux["class_logits"])
                     aux_mask_logits_per_frame[i].append(aux["mask_logits"])
 
         aux_outputs = []
-        if aux_class_logits_per_frame is not None:
-            for class_logits_list, mask_logits_list in zip(aux_class_logits_per_frame, aux_mask_logits_per_frame):
-                aux_outputs.append({
-                    "class_logits": torch.stack(class_logits_list, dim=1),
-                    "mask_logits": torch.stack(mask_logits_list, dim=1),
-                })
+        if aux_mask_logits_per_frame is not None:
+            for mask_logits_list in aux_mask_logits_per_frame:
+                aux_outputs.append({"mask_logits": torch.stack(mask_logits_list, dim=1)})
 
         return {
-            "class_logits": torch.stack(class_logits_per_frame, dim=1),
             "mask_logits": torch.stack(mask_logits_per_frame, dim=1),
             "aux_outputs": aux_outputs,
         }

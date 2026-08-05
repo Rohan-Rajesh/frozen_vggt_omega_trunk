@@ -27,7 +27,6 @@ class ModelConfig:
     query_dim: int  # QueryHead's internal embedding dim for queries/L2 blocks (1024, matches VidEoMT's checkpoint for warm-starting).
     query_num_heads: int  # Attention heads in QueryHead's L2 blocks (16, matches VidEoMT/aggregator convention of head_dim=64 at query_dim=1024).
     num_queries: int  # Number of learned object-tracking query slots (200, VidEoMT default). Fixed for the whole clip -- never grows/shrinks across frames.
-    num_classes: int  # class_head output dim = real classes + 1 no-object class. 2 = 1 real class + no-object (this dataset forces every mask's label to 1, i.e. single-class detection).
     l2_depth: int  # Number of L2 (query-refinement) transformer blocks appended after the frozen aggregator (4, VidEoMT default -- see query_tracker/layers.py).
 
 
@@ -41,23 +40,20 @@ class DataConfig:
 
 @dataclasses.dataclass
 class MatcherConfig:
-    cost_class: float  # Relative weight of classification cost in the Hungarian matching cost matrix (1.0).
-    cost_mask: float  # Relative weight of the point-sampled sigmoid BCE mask cost (1.0).
+    cost_mask: float  # Relative weight of the point-sampled sigmoid BCE mask cost (20.0). No cost_class -- there is no class_head/classification cost in this model at all, see query_head.py's module docstring.
     cost_dice: float  # Relative weight of the point-sampled dice mask cost (1.0).
     num_points: int  # Random points sampled per mask when computing matching cost (12544 = 112^2, VidEoMT default) -- cheaper than a dense per-pixel cost.
 
 
 @dataclasses.dataclass
 class CriterionConfig:
-    num_classes: int  # Real object categories, excluding no-object (1 -- must be consistent with model.num_classes = num_classes + 1).
-    loss_ce_weight: float  # Relative weight of the classification CE loss in the total training loss (1.0).
-    loss_mask_weight: float  # Relative weight of the point-sampled mask BCE loss (1.0).
+    loss_mask_weight: float  # Relative weight of the point-sampled mask BCE loss (20.0).
     loss_dice_weight: float  # Relative weight of the point-sampled mask dice loss (1.0).
-    aux_loss_weight: float  # Relative weight applied to EVERY loss term (loss_ce/loss_mask/loss_dice) for EVERY intermediate L2 block's deep-supervision prediction (1.0, matches the final layer's own weights -- Mask2Former/EoMT convention). Only used while mask annealing is enabled (see MaskAnnealingConfig) -- QueryHead produces no aux_outputs once every block's P_mask has decayed to 0.
-    eos_coef: float  # Static alpha_t weight for the no-object class in FOCAL loss (0.05) -- loss_ce is focal loss (Lin et al.) on LogitNorm'd logits, not plain eos_coef-weighted CE; see criterion.py's module docstring for why LogitNorm alone (bounds magnitude, prevents saturation) was insufficient to prevent class_head collapse under this task's severe (~150:1) no-object:real-class query imbalance, and CriterionConfig.focal_gamma for the other focal-loss knob.
-    logit_norm_temperature: float  # LogitNorm's temperature (Wei et al., ICML 2022) -- class_logits are rescaled to a FIXED NORM of 1/temperature (logits / (||logits|| * temperature)) before loss_ce's focal-loss call, decoupling logit DIRECTION (what the loss trains) from MAGNITUDE (which plain softmax CE has no mechanism to bound -- see criterion.py's module docstring for the saturation symptom this was added to fix). CRITICAL for a 2-class (num_classes=1 + no-object) head: smaller temperature -> larger FIXED post-normalization norm -> the 2-logit softmax gap gets amplified enormously (e.g. temperature=0.04 forces every normalized vector to norm 25, which saturates a 2-class softmax to exactly 0.0/1.0 for almost ANY nonzero raw logit direction). 0.04 (Wei et al.'s reported best value for CIFAR/ImageNet's MANY-class setting) was tried first and silently saturated loss_ce's actual training signal for an entire 60k-iteration run -- confirmed via real_class_prob computed on POST-LogitNorm logits reading exactly 0.0000 for every query, even though the (pre-LogitNorm) raw logits looked healthy and small. Raised to 1.0 (near-"no normalization" while still bounding runaway magnitude growth) after that finding -- see the class-collapse investigation in memory.
-    focal_gamma: float  # Focal loss's focusing parameter (2.0, RetinaNet's standard default) -- controls how strongly ALREADY-confident predictions (correct or not) get down-weighted; (1-p_t)^gamma, so gamma=0 reduces to plain alpha-weighted CE, larger gamma focuses training more aggressively on hard/low-confidence examples.
-    losses: list[str]  # Which loss terms to compute: subset of {"labels", "masks"} (both, by default).
+    loss_empty_mask_weight: float  # Relative weight of the plain (non-point-sampled) BCE-toward-all-zero loss applied to UNMATCHED queries (5.0). Originally set to 20.0 (matching loss_mask_weight) after a real run showed 74-99.5% of unmatched queries clearing keep_threshold at inference, fully explaining AP=0.000 despite excellent matched-query IoU -- see criterion.py's module docstring ("EMPTY-MASK SUPERVISION"). That DID fix the false-positive rate (frac>keep_threshold dropped to 0.01-0.05), but a subsequent 14000+-iteration run (iter 12000->26000) showed output_queries' shared/per_query ratio plateau at an elevated 4.4-6.25x (healthy range: 0.07-0.3x) WHILE matched-query IoU visibly degraded over the same window (0.78-0.94 -> 0.02-0.50) -- consistent with pushing ~198/200 queries toward the SAME target every step giving the model a cheap shortcut (collapse those queries toward a shared "unmatched slot" representation) that was starting to bleed into and degrade the real per-query signal from the 1-3 matched queries. Lowered to 5.0 to reduce that pressure while still suppressing false positives. If shared/per_query ratio and matched-query IoU both improve, this was the right lever; if not, the empty-mask mechanism itself (not just its weight) needs rethinking. See the class-collapse investigation in memory.
+    loss_empty_mask_peak_weight: float  # Relative weight of the top-k-peak BCE-toward-zero loss applied to UNMATCHED queries (5.0, matches loss_empty_mask_weight -- see that field's docstring for why both were lowered from 20.0). Added after loss_empty_mask ALONE proved insufficient: its whole-mask mean BCE converged to ~0 while unmatched queries kept a small, sharp, confidently-foreground blob that a mean over many correct background pixels can't see, but mask_confidence_scores (a mean over only the thresholded foreground region) scores highly -- see criterion.py's module docstring ("MEAN-BCE ALONE WASN'T ENOUGH") for the full investigation.
+    empty_mask_peak_k: int  # Number of highest-probability pixels averaged per unmatched query for loss_empty_mask_peak (50) -- a soft proxy for "the peak region a keep_threshold-based scorer would fire on"; see top_k_peak_ce_loss in criterion.py.
+    aux_loss_weight: float  # Relative weight applied to EVERY loss term (loss_mask/loss_dice/loss_empty_mask/loss_empty_mask_peak) for EVERY intermediate L2 block's deep-supervision prediction (1.0, matches the final layer's own weights -- Mask2Former/EoMT convention). Only used while mask annealing is enabled (see MaskAnnealingConfig) -- QueryHead produces no aux_outputs once every block's P_mask has decayed to 0.
+    losses: list[str]  # Which loss terms to compute: subset of {"masks"} (just "masks" -- no classification loss/class_head at all, see criterion.py's module docstring for why).
     num_points: int  # Points sampled per mask for the point-sampled BCE/dice losses (12544, same convention as MatcherConfig.num_points but a separate knob since they're conceptually independent).
     oversample_ratio: float  # Uncertainty-guided sampling: how many candidate points to oversample before keeping the most uncertain ones (3.0 = 3x num_points candidates, VidEoMT default).
     importance_sample_ratio: float  # Fraction of the final num_points that come from the most-uncertain candidates vs. fresh random points (0.75, VidEoMT default).
@@ -99,6 +95,8 @@ class TrainConfig:
 @dataclasses.dataclass
 class EvalConfig:
     mask_threshold: float  # Sigmoid probability threshold for a foreground pixel when postprocessing predicted masks (0.5).
+    keep_threshold: float  # Mask-confidence score (see postprocess.py's mask_confidence_scores) above which a query is kept as a detection (0.5). No class_head/classification threshold -- see postprocess.py's module docstring.
+    category_id: int  # The "labels"/category_id value assigned to every kept detection (1). MUST match the real category_id used in the dataset's annotations.json (standard YTVIS/COCO convention: 1-indexed) -- YTVOSeval matches detections to ground truth PER CATEGORY, so a mismatch here silently produces AP=0.0000 regardless of prediction quality. This was the actual root cause of AP staying at exactly 0.0000 throughout an extensive class-collapse investigation (see memory), independent of every training-time fix attempted -- see eval.py's and postprocess.py's module docstrings for the full investigation.
     log_every: int  # Print an inference-progress log line every this many videos (5).
     device: str  # torch device string ("cuda").
 

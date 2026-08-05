@@ -1,8 +1,10 @@
 """
 Training loop for QueryTracker: frozen VGGT-Omega aggregator + QueryHead,
-trained with VideoSetCriterion (focal classification loss on LogitNorm'd
-logits + mask BCE + mask dice, matched via ConsistentHungarianMatcher) and
-the AdamW + two-stage warmup-poly schedule from query_tracker/optim.py.
+trained with VideoSetCriterion (mask BCE + mask dice for matched queries,
+plus an empty-mask BCE for unmatched queries -- no classification loss, no
+class_head, see query_head.py's and criterion.py's module docstrings),
+matched via ConsistentHungarianMatcher, and the AdamW + two-stage
+warmup-poly schedule from query_tracker/optim.py.
 
 Gradient accumulation, not true batching
 -----------------------------------------
@@ -16,29 +18,24 @@ gradients are accumulated before one optimizer.step().
 
 The #1 correctness trap with this approach: VideoSetCriterion's losses are
 each normalized by a running total -- `num_masks` (total GT track count) for
-loss_mask/loss_dice, `ce_normalizer` (total num_frames*num_queries elements,
-see criterion.py's loss_labels docstring) for loss_ce -- *inside* the loss,
-before backward(). If each video's backward() call uses its own LOCAL
-normalizer, summing gradients across an accumulation window computes
-sum(loss_i / norm_i), NOT sum(loss_i) / sum(norm_i) -- these differ whenever
-norm_i varies across videos in the window (e.g. one video with 1 track,
-another with 8), and only the latter matches what a true batched loss would
-produce.
+loss_mask/loss_dice, `num_empty_masks` (total unmatched-query count) for
+loss_empty_mask -- *inside* the loss, before backward(). If each video's
+backward() call uses its own LOCAL normalizer, summing gradients across an
+accumulation window computes sum(loss_i / norm_i), NOT sum(loss_i) /
+sum(norm_i) -- these differ whenever norm_i varies across videos in the
+window (e.g. one video with 1 track, another with 8), and only the latter
+matches what a true batched loss would produce.
 
-Fix: a two-pass accumulation window. Pass 1 peeks at every video's `labels`
+Fix: a two-pass accumulation window. Pass 1 peeks at every video's `masks`
 tensor (already loaded by the dataloader -- no model forward needed) to
-compute BOTH window-wide totals upfront (`num_masks` directly, `ce_normalizer`
-via `VideoSetCriterion.ce_normalizer_for`, computable with no forward pass
-since loss_ce's normalizer is a plain element count, independent of GT
-content or predictions -- see that method's docstring: focal loss's
-per-element weight depends on the model's OWN prediction, so unlike
-eos_coef-weighted plain CE's class-weighted-sum normalizer, only a plain
-count can be computed before any forward pass). Pass 2 runs one
-forward+backward per video, passing those SAME fixed totals into
-VideoSetCriterion.forward(..., num_masks=..., ce_normalizer=...) instead of
-letting either default to each video's own count. This exactly reproduces
-the gradient a true batched loss would produce, while still only ever
-holding one video's forward-pass activations in memory at a time.
+compute BOTH window-wide totals upfront (num_masks directly, num_empty_masks
+via VideoSetCriterion.num_empty_masks_for -- both computable with no forward
+pass, see that method's docstring). Pass 2 runs one forward+backward per
+video, passing those SAME fixed totals into VideoSetCriterion.forward(...,
+num_masks=..., num_empty_masks=...) instead of letting either default to
+each video's own count. This exactly reproduces the gradient a true batched
+loss would produce, while still only ever holding one video's forward-pass
+activations in memory at a time.
 
 Multi-GPU (DDP)
 ----------------
@@ -53,13 +50,13 @@ matching VidEoMT's own convention), not per-GPU: with
 `--effective-batch-size 8` on 4 GPUs, each rank accumulates 2 videos per
 window, not 8 (world_size=1 -- the no-torchrun case -- reduces to today's
 single-process behavior exactly). This means the SAME two-pass
-normalization trap that motivated `ce_normalizer_for`/`num_masks` sharing
-applies again, one level up: `window_num_masks`/`window_ce_normalizer` must
-be computed over the FULL global window (all ranks' videos combined, via
-all-reduce), not just each rank's local slice -- otherwise DDP's gradient
-all-reduce (a SUM across ranks) would combine gradients that were each
-normalized against a different, rank-local total, which is the exact same
-sum(loss_i/norm_i) != sum(loss_i)/sum(norm_i) bug in a different guise.
+normalization trap that motivated `num_masks` sharing applies again, one
+level up: `window_num_masks` must be computed over the FULL global window
+(all ranks' videos combined, via all-reduce), not just each rank's local
+slice -- otherwise DDP's gradient all-reduce (a SUM across ranks) would
+combine gradients that were each normalized against a different, rank-local
+total, which is the exact same sum(loss_i/norm_i) != sum(loss_i)/sum(norm_i)
+bug in a different guise.
 
 Gradients are only synced once per optimizer step (via `model.no_sync()`
 for every backward() except the window's last), not once per video --
@@ -71,6 +68,7 @@ import argparse
 import datetime
 import os
 import time
+from collections import deque
 
 import torch
 import torch.distributed as dist
@@ -78,10 +76,11 @@ from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DistributedSampler
 
 from query_tracker.config import CONFIG
-from query_tracker.criterion import VideoSetCriterion, downsample_masks, logit_norm
+from query_tracker.criterion import VideoSetCriterion, downsample_masks
 from query_tracker.consistent_matcher import ConsistentHungarianMatcher
 from query_tracker.eval import run_evaluation
 from query_tracker.optim import build_optimizer, build_scheduler
+from query_tracker.postprocess import mask_confidence_scores
 from query_tracker.query_tracker import QueryTracker
 from query_tracker.ytvis_dataloader import YTVISDataset, collate_fn
 
@@ -159,50 +158,70 @@ def _mask_anneal_prob(start_iter: int, current_iter: int, end_iter: int, poly_po
 
 
 @torch.no_grad()
-def _matcher_quality_stats(
-    matcher: torch.nn.Module, outputs: dict, targets: list[dict], logit_norm_temperature: float
-) -> dict:
+def _matcher_quality_stats(matcher: torch.nn.Module, outputs: dict, targets: list[dict]) -> dict:
     """Runs the SAME matcher call criterion.forward makes internally (cheap,
     @torch.no_grad(), no side effects) purely for diagnostics: how good are
-    the query<->GT assignments the matcher is actually producing? A
-    class_head collapse driven by genuine class imbalance should still show
-    GOOD matches (high IoU) on whichever query each GT track lands on -- the
-    problem would be purely "predict no-object more often than not" pressure
-    from the loss weighting. If matches are instead poor (low IoU, i.e. the
-    matcher isn't even reliably picking a query that's actually painting the
-    right pixels), then loss_ce is supervising class_head on effectively
-    noisy/inconsistent targets from one video to the next, which would ALSO
-    produce a real-vs-no-object collapse regardless of eos_coef -- a
-    completely different root cause requiring a completely different fix
-    (matcher costs / mask quality, not classification-loss weighting). See
-    the class-collapse investigation in memory for why this needed
-    isolating: cost_mask was found to be weighted 20.0 (matching VidEoMT,
-    not our earlier guessed 1.0), so matching could plausibly be dominated
-    by mask cost in a way that behaves very differently from what our
-    earlier (wrongly-weighted) matcher-cost analysis assumed.
+    the query<->GT assignments the matcher is actually producing (mask cost/
+    dice cost only, see consistent_matcher.py -- no classification cost,
+    this model has no class_head)? Also reports each matched query's own
+    mask_confidence_scores value (see postprocess.py) -- the mask-quality
+    signal that now drives keep/discard at inference, in place of a
+    classifier -- so a poor confidence score on a genuinely well-matched
+    (high-IoU) query is directly visible as a training-health signal, the
+    same role class_head's real_class_prob used to play before it was
+    removed entirely (see criterion.py's module docstring for that history).
 
-    Reports BOTH raw-logit and LogitNorm'd (i.e. what loss_ce is ACTUALLY
-    trained on -- see criterion.py's loss_labels) real-class probability for
-    the matched query. These can differ enormously: a full 60k-iteration run
-    at logit_norm_temperature=0.04 showed raw probs around 0.19-0.24 (looked
-    healthy) while the LogitNorm'd probs were 0.0000 for every query (fully
-    saturated) -- the diagnostic previously only reported the raw version,
-    which silently hid that loss_ce's actual training signal was saturated
-    the entire run. Never trust raw-logit probabilities alone as a proxy for
-    what the loss is training on when LogitNorm is active.
+    ALSO reports mask_confidence_scores for the UNMATCHED queries (every
+    query NOT assigned a GT track this clip -- the vast majority, ~198-199
+    of 200). These queries get NO mask-loss gradient (loss_masks only
+    supervises matched queries), so nothing ever explicitly trains them
+    toward "predict nothing here" -- unlike the old class_head design, where
+    an unmatched query was explicitly labeled no-object and trained toward
+    it. If mask_head's weights generalize a "sharp, confident-looking mask"
+    STYLE from training on matched queries, an unmatched query could produce
+    a confident (by mask_confidence_scores' definition -- internally
+    consistent thresholded region) but MEANINGLESS mask, since nothing
+    constrains WHERE that confidence points for a query that was never a
+    real target. At inference (postprocess.py), every one of the 200 queries
+    is scored and kept independently, with NO matcher involved at all -- if
+    unmatched queries are commonly high-confidence, this would flood eval
+    with false-positive detections and could fully explain AP=0.000 despite
+    excellent matched-query IoU/confidence during training. See the
+    class-collapse investigation in memory.
 
     Returns {} if the clip has zero GT tracks (nothing to match).
     """
     mask_h, mask_w = outputs["mask_logits"].shape[-2:]
     ds_targets = [
-        {"labels": t["labels"], "masks": downsample_masks(t["masks"], (mask_h, mask_w))} for t in targets
+        {"masks": downsample_masks(t["masks"], (mask_h, mask_w))} for t in targets
     ]
     indices = matcher(outputs, ds_targets)
     pred_idx, gt_idx = indices[0]
-    if pred_idx.numel() == 0:
-        return {}
 
-    pred_masks = (outputs["mask_logits"][0, :, pred_idx].sigmoid() > 0.5)  # (T, num_matched, H, W)
+    all_mask_logits = outputs["mask_logits"][0]  # (T, num_queries, H, W)
+    num_queries = all_mask_logits.shape[1]
+    all_confidence = mask_confidence_scores(all_mask_logits, mask_threshold=0.5)  # (num_queries,)
+
+    unmatched_mask = torch.ones(num_queries, dtype=torch.bool, device=all_confidence.device)
+    if pred_idx.numel() > 0:
+        unmatched_mask[pred_idx] = False
+    unmatched_confidence = all_confidence[unmatched_mask]  # (num_queries - num_matched,)
+
+    stats = {
+        "num_unmatched": int(unmatched_mask.sum()),
+        "unmatched_mask_confidence_mean": unmatched_confidence.mean().item() if unmatched_confidence.numel() else float("nan"),
+        "unmatched_mask_confidence_max": unmatched_confidence.max().item() if unmatched_confidence.numel() else float("nan"),
+        "unmatched_frac_above_keep_threshold": (
+            (unmatched_confidence > CONFIG.eval.keep_threshold).float().mean().item()
+            if unmatched_confidence.numel() else float("nan")
+        ),
+    }
+
+    if pred_idx.numel() == 0:
+        return stats
+
+    pred_mask_logits = all_mask_logits[:, pred_idx]  # (T, num_matched, H, W)
+    pred_masks = pred_mask_logits.sigmoid() > 0.5
     gt_masks = ds_targets[0]["masks"][gt_idx].to(pred_masks.device).bool()  # (num_matched, T, H, W)
     gt_masks = gt_masks.transpose(0, 1)  # (T, num_matched, H, W)
 
@@ -210,18 +229,16 @@ def _matcher_quality_stats(
     union = (pred_masks | gt_masks).sum(dim=(0, 2, 3)).float()
     iou = torch.where(union > 0, intersection / union, torch.zeros_like(union))
 
-    matched_logits = outputs["class_logits"][0, :, pred_idx]  # (T, num_matched, C)
-    raw_real_class_probs = matched_logits.softmax(dim=-1)[..., :-1]
-    normed_real_class_probs = logit_norm(matched_logits.float(), logit_norm_temperature).softmax(dim=-1)[..., :-1]
+    confidence = mask_confidence_scores(pred_mask_logits, mask_threshold=0.5)  # (num_matched,)
 
-    return {
+    stats.update({
         "num_matched": int(pred_idx.numel()),
         "iou_min": iou.min().item(),
         "iou_mean": iou.mean().item(),
         "iou_max": iou.max().item(),
-        "matched_real_class_prob_mean": raw_real_class_probs.mean().item(),
-        "matched_real_class_prob_normed_mean": normed_real_class_probs.mean().item(),
-    }
+        "matched_mask_confidence_mean": confidence.mean().item(),
+    })
+    return stats
 
 
 def _mask_anneal_probs(step: int) -> list[float] | None:
@@ -281,36 +298,39 @@ def train(
     matcher = ConsistentHungarianMatcher()
     criterion = VideoSetCriterion(matcher=matcher, num_aux_layers=num_aux_layers).to(device)
 
-    # Captures class_head's INPUT (output_queries) for diagnostics, without
-    # changing QueryHead's return contract (which criterion.py/
-    # consistent_matcher.py also consume) -- see the class-collapse
-    # investigation this was added for: bias values alone didn't explain a
-    # second collapse after fixing matcher.cost_class, so we need to see
-    # whether the problem is upstream of class_head (e.g. output_queries
-    # itself degenerate) rather than in class_head's own weights.
+    # Captures output_queries (query_head.norm's output -- see query_head.py's
+    # run_l2_blocks, where self.norm is applied once per L2 block, so within
+    # one frame's forward pass the LAST call is the final block's, i.e. the
+    # frame's output_queries) for diagnostics -- kept from the class-collapse
+    # investigation (see criterion.py's module docstring) as a general
+    # representation-health check: a degenerate/collapsed output_queries
+    # (e.g. every query converging to the same vector) would show up here
+    # as a large shared/per-query-deviation ratio, independent of whatever
+    # currently consumes output_queries downstream (today: mask_head only,
+    # no class_head).
     last_output_queries_stats = {}
 
-    def _capture_output_queries(module, args):
-        output_queries = args[0].detach()  # (B, num_queries, query_dim)
+    def _capture_output_queries(module, args, output):
+        output_queries = output.detach()  # (B, num_queries, query_dim)
         last_output_queries_stats["norm"] = output_queries.norm().item()
         last_output_queries_stats["std"] = output_queries.std().item()
         last_output_queries_stats["has_nan"] = bool(torch.isnan(output_queries).any())
         last_output_queries_stats["has_inf"] = bool(torch.isinf(output_queries).any())
 
-        # Shared (across-query mean) vs per-query-diagnostic (deviation from
-        # that mean) decomposition -- tests whether class_head could plausibly
-        # be fitting a shortcut on the shared/DC component (e.g. inherited
-        # from Q^lrn / self.q.weight, which is the SAME fixed embedding for
-        # every training clip) rather than the genuinely per-query signal
-        # that should drive real-class-vs-no-object decisions. A large,
-        # growing shared_norm relative to per_query_deviation_norm supports
-        # that theory. See the class-collapse investigation this was added for.
+        # Shared (across-query mean) vs per-query-deviation decomposition --
+        # tests whether output_queries has collapsed to a shared/DC component
+        # (e.g. inherited from Q^lrn / self.q.weight, the SAME fixed
+        # embedding for every training clip) rather than carrying genuine
+        # per-query information. A large, growing shared_norm relative to
+        # per_query_deviation_norm indicates collapse -- see the
+        # class-collapse investigation in memory (a real run once reached a
+        # shared/per_query ratio of ~60000x under a bad loss configuration).
         shared_component = output_queries.mean(dim=1, keepdim=True)  # (B, 1, query_dim)
         per_query_deviation = output_queries - shared_component
         last_output_queries_stats["shared_norm"] = shared_component.norm().item()
         last_output_queries_stats["per_query_deviation_norm"] = per_query_deviation.norm(dim=-1).mean().item()
 
-    raw_model.query_head.class_head.register_forward_pre_hook(_capture_output_queries)
+    raw_model.query_head.norm.register_forward_hook(_capture_output_queries)
 
     dataset = YTVISDataset(
         os.path.join(train_root_path, "annotations.json"),
@@ -341,24 +361,39 @@ def train(
     data_iter = _infinite(dataloader, sampler)
     step = 0
     train_start = time.perf_counter()
+
+    # Rolling window of matched-query IoU/mask_confidence readings, ACROSS
+    # steps (not just the single last-local-video snapshot _matcher_quality_
+    # stats reports each log_every steps) -- individual snapshots are noisy
+    # (often only 1-2 matched queries per logged video, see
+    # _matcher_quality_stats), so a trend claim based on a handful of chat-
+    # pasted log lines can be misleading. This smooths over ROLLING_WINDOW
+    # matched videos (not steps -- "no GT tracks in this clip" logs don't
+    # push anything into the deque) so the printed rolling mean reflects
+    # many more matched-query observations than a single [diag] line does.
+    ROLLING_WINDOW = 200
+    rolling_iou = deque(maxlen=ROLLING_WINDOW)
+    rolling_mask_confidence = deque(maxlen=ROLLING_WINDOW)
+
     while step < max_iters:
         local_window = [_to_device(next(data_iter), device) for _ in range(local_window_size)]
 
-        # Pass 1: window-wide loss normalizers. Computed locally with no
-        # model forward, then all-reduced across ranks so every rank
-        # normalizes against the SAME global total -- see module docstring
-        # for why this must span ranks, not just this rank's local videos.
-        local_targets = [{"labels": sample["labels"]} for sample in local_window]
-        local_num_masks = sum(len(t["labels"]) for t in local_targets)
-        local_ce_normalizer = criterion.ce_normalizer_for(
-            num_frames=num_frames, num_queries=raw_model.query_head.num_queries, targets=local_targets
+        # Pass 1: window-wide num_masks/num_empty_masks normalizers.
+        # Computed locally with no model forward, then all-reduced across
+        # ranks so every rank normalizes against the SAME global total --
+        # see module docstring for why this must span ranks, not just each
+        # rank's local videos.
+        local_num_masks = sum(sample["masks"].shape[0] for sample in local_window)
+        local_num_empty_masks = criterion.num_empty_masks_for(
+            num_queries=raw_model.query_head.num_queries,
+            targets=[{"masks": sample["masks"]} for sample in local_window],
         )
         window_num_masks = max(_all_reduce_sum(local_num_masks, device), 1)
-        window_ce_normalizer = _all_reduce_sum(local_ce_normalizer, device)
+        window_num_empty_masks = max(_all_reduce_sum(local_num_empty_masks, device), 1)
 
         optimizer.zero_grad(set_to_none=True)
         window_losses = {k: 0.0 for k in criterion.weight_dict}
-        last_class_logits = None
+        last_mask_logits = None
         last_match_quality = {}
 
         # Per-block P_mask for EoMT-style masked attention/deep supervision,
@@ -368,7 +403,7 @@ def train(
         attn_mask_probs = _mask_anneal_probs(step)
 
         # Pass 2: one forward+backward per LOCAL video, sharing the
-        # GLOBAL normalizers. DDP syncs gradients (all-reduce) automatically
+        # GLOBAL normalizer. DDP syncs gradients (all-reduce) automatically
         # on backward() -- no_sync() suppresses that for every video except
         # the window's last, so ranks sync once per optimizer step (matching
         # a true batched call) instead of once per video.
@@ -382,16 +417,17 @@ def train(
             )
             with sync_context:
                 outputs = model(sample["image"], patch_h, patch_w, attn_mask_probs=attn_mask_probs)
-                last_class_logits = outputs["class_logits"].detach()
-                targets = [{"labels": sample["labels"], "masks": sample["masks"]}]
+                last_mask_logits = outputs["mask_logits"].detach()
+                targets = [{"masks": sample["masks"]}]
 
                 if is_last_in_window:
-                    last_match_quality = _matcher_quality_stats(
-                        matcher, outputs, targets, criterion.logit_norm_temperature
-                    )
+                    last_match_quality = _matcher_quality_stats(matcher, outputs, targets)
+                    if "iou_mean" in last_match_quality:
+                        rolling_iou.append(last_match_quality["iou_mean"])
+                        rolling_mask_confidence.append(last_match_quality["matched_mask_confidence_mean"])
 
                 losses = criterion(
-                    outputs, targets, num_masks=window_num_masks, ce_normalizer=window_ce_normalizer
+                    outputs, targets, num_masks=window_num_masks, num_empty_masks=window_num_empty_masks
                 )
                 weighted = sum(criterion.weight_dict[k] * v for k, v in losses.items())
                 # Divide by the GLOBAL effective_batch_size (not local_window_size)
@@ -410,69 +446,39 @@ def train(
             [p for p in raw_model.parameters() if p.requires_grad], max_norm=CONFIG.optim.grad_clip_max_norm
         )
 
-        # class_head diagnostics, captured BEFORE optimizer.step() (which would
-        # otherwise update the weights out from under this snapshot) -- added
-        # to distinguish "class_head's gradient is genuinely near-zero /
-        # something is broken in its training signal" from "loss_ce's value is
-        # just small and rounds to 0.0000 in the log at 4 decimal places".
-        # See the class-collapse investigation this was added for.
-        class_head_weight_norm = raw_model.query_head.class_head.weight.detach().norm().item()
-        class_head_grad_norm = (
-            raw_model.query_head.class_head.weight.grad.detach().norm().item()
-            if raw_model.query_head.class_head.weight.grad is not None
-            else float("nan")
-        )
-        # Bias values directly (not just norm): a Linear layer collapsing to
-        # "always predict no-object" for every query, regardless of input,
-        # shows up as the bias term alone driving the decision -- bias gets
-        # gradient contribution from every example regardless of features, so
-        # it saturates fastest under severe, consistent class imbalance. Class
-        # index order matches CriterionConfig.num_classes + 1: real class(es)
-        # first, no-object last.
-        class_head_bias = raw_model.query_head.class_head.bias.detach().tolist()
+        # mask_head diagnostics, captured BEFORE optimizer.step() (which would
+        # otherwise update the weights out from under this snapshot). No
+        # class_head anymore (see criterion.py's module docstring) -- these
+        # track mask_head (the sole remaining prediction head) instead, for
+        # the same "is training actually progressing" visibility class_head's
+        # diagnostics used to provide.
+        mask_head_weight_norm = sum(
+            p.detach().norm().item() ** 2 for p in raw_model.query_head.mask_head.parameters()
+        ) ** 0.5
+        mask_head_grad_norm = sum(
+            p.grad.detach().norm().item() ** 2
+            for p in raw_model.query_head.mask_head.parameters()
+            if p.grad is not None
+        ) ** 0.5
         # query_updater is a plain Linear applied to Q_{t-1} in fuse_queries
         # (Q_t^F = query_updater(Q_{t-1}) + Q^lrn) -- its bias is a candidate
-        # source of the growing shared/DC component in output_queries: a
+        # source of a growing shared/DC component in output_queries: a
         # Linear layer's bias is EXACTLY a shared, input-independent additive
         # term, injected fresh every frame and compounding across a clip's T
-        # frames. See the class-collapse investigation this was added for.
+        # frames. See the class-collapse investigation in memory.
         query_updater_bias_norm = raw_model.query_head.query_updater.bias.detach().norm().item()
         query_updater_weight_norm = raw_model.query_head.query_updater.weight.detach().norm().item()
         q_lrn_norm = raw_model.query_head.q.weight.detach().norm().item()
-        if last_class_logits is not None:
-            # RAW-logit softmax probs -- NOT what loss_ce is actually trained
-            # on when LogitNorm is active (see criterion.py's loss_labels).
-            # Reported alongside the LogitNorm'd version below specifically
-            # because a full 60k-iteration run at logit_norm_temperature=0.04
-            # showed these raw probs looking healthy (0.19-0.24) while the
-            # LogitNorm'd probs the loss actually trained on were 0.0000 for
-            # every query the entire run -- see the class-collapse
-            # investigation in memory. Never read this line alone as "is
-            # training healthy" when LogitNorm is on.
-            real_class_probs = last_class_logits.softmax(dim=-1)[..., :-1]
+        if last_mask_logits is not None:
+            # mask_confidence_scores expects (T, Q, H, W); last_mask_logits
+            # is (B, T, Q, H, W) with B=1 in practice (see QueryTracker's
+            # forward docstring).
+            mask_confidences = mask_confidence_scores(last_mask_logits[0], mask_threshold=0.5)
             diag_min, diag_mean, diag_max = (
-                real_class_probs.min().item(), real_class_probs.mean().item(), real_class_probs.max().item()
+                mask_confidences.min().item(), mask_confidences.mean().item(), mask_confidences.max().item()
             )
-            normed_logits = logit_norm(last_class_logits.float(), criterion.logit_norm_temperature)
-            normed_real_class_probs = normed_logits.softmax(dim=-1)[..., :-1]
-            diag_normed_min, diag_normed_mean, diag_normed_max = (
-                normed_real_class_probs.min().item(),
-                normed_real_class_probs.mean().item(),
-                normed_real_class_probs.max().item(),
-            )
-            # RAW (pre-softmax, pre-LogitNorm) logits for the first 10 queries,
-            # last frame of the last local video processed this step -- shows
-            # the actual numbers driving collapse instead of only softmax'd
-            # summary stats, e.g. distinguishes "all logits uniformly very
-            # negative" (supports a shared/non-diverse output_queries
-            # component dominating class_head's weight) from "one enormous
-            # outlier logit skewing softmax" or other patterns summary stats
-            # hide.
-            raw_logits_sample = last_class_logits[0, -1, :10].tolist()
         else:
             diag_min = diag_mean = diag_max = float("nan")
-            diag_normed_min = diag_normed_mean = diag_normed_max = float("nan")
-            raw_logits_sample = []
 
         optimizer.step()
         scheduler.step()
@@ -493,9 +499,10 @@ def train(
             print(
                 f"iter {step:6d}/{max_iters}  eta {eta}  "
                 f"total_loss {total_loss:.4f}  "
-                f"loss_ce {window_losses['loss_ce']:.4f}  "
                 f"loss_mask {window_losses['loss_mask']:.4f}  "
                 f"loss_dice {window_losses['loss_dice']:.4f}  "
+                f"loss_empty_mask {window_losses['loss_empty_mask']:.4f}  "
+                f"loss_empty_mask_peak {window_losses['loss_empty_mask_peak']:.4f}  "
                 f"loss_aux_total {aux_loss_total:.4f}  "
                 f"lr {lr:.3e}  "
                 f"world_size {world_size}",
@@ -504,27 +511,16 @@ def train(
             if attn_mask_probs is not None:
                 probs_str = "/".join(f"{p:.3f}" for p in attn_mask_probs)
                 print(f"    [diag] mask_anneal P_mask per L2 block: [{probs_str}]", flush=True)
-            bias_str = "/".join(f"{b:.4f}" for b in class_head_bias)
             print(
-                f"    [diag] class_head weight_norm {class_head_weight_norm:.4f}  "
-                f"grad_norm {class_head_grad_norm:.6f}  "
-                f"bias(real.../no-object) [{bias_str}]  "
-                f"raw real_class_prob(min/mean/max) "
+                f"    [diag] mask_head weight_norm {mask_head_weight_norm:.4f}  "
+                f"grad_norm {mask_head_grad_norm:.6f}  "
+                f"mask_confidence(min/mean/max on last local video) "
                 f"{diag_min:.4f}/{diag_mean:.4f}/{diag_max:.4f}",
-                flush=True,
-            )
-            # LogitNorm'd real_class_prob -- what loss_ce is ACTUALLY trained
-            # on (see criterion.py's loss_labels). Can differ enormously from
-            # the raw-logit line above; see that line's comment above for why
-            # both are printed.
-            print(
-                f"    [diag] LogitNorm'd (temp={criterion.logit_norm_temperature}) real_class_prob(min/mean/max) "
-                f"{diag_normed_min:.4f}/{diag_normed_mean:.4f}/{diag_normed_max:.4f}",
                 flush=True,
             )
             oq = last_output_queries_stats
             print(
-                f"    [diag] output_queries (class_head's input) "
+                f"    [diag] output_queries (query_head.norm's output) "
                 f"norm {oq.get('norm', float('nan')):.4f}  "
                 f"std {oq.get('std', float('nan')):.6f}  "
                 f"has_nan {oq.get('has_nan')}  has_inf {oq.get('has_inf')}",
@@ -539,10 +535,6 @@ def train(
                 f"shared/per_query ratio {ratio:.2f}x",
                 flush=True,
             )
-            logits_str = "  ".join(
-                f"q{i}=[{pair[0]:.3f},{pair[1]:.3f}]" for i, pair in enumerate(raw_logits_sample)
-            )
-            print(f"    [diag] raw class_logits, first 10 queries (real,no-object): {logits_str}", flush=True)
             print(
                 f"    [diag] query_updater bias_norm {query_updater_bias_norm:.4f}  "
                 f"weight_norm {query_updater_weight_norm:.4f}  "
@@ -550,16 +542,46 @@ def train(
                 flush=True,
             )
             mq = last_match_quality
-            if mq:
+            if "num_matched" in mq:
                 print(
                     f"    [diag] matcher quality (last local video): num_matched {mq['num_matched']}  "
                     f"IoU(min/mean/max) {mq['iou_min']:.4f}/{mq['iou_mean']:.4f}/{mq['iou_max']:.4f}  "
-                    f"matched-query real_class_prob raw(mean) {mq['matched_real_class_prob_mean']:.4f}  "
-                    f"LogitNorm'd(mean) {mq['matched_real_class_prob_normed_mean']:.4f}",
+                    f"matched-query mask_confidence(mean) {mq['matched_mask_confidence_mean']:.4f}",
                     flush=True,
                 )
-            else:
+            elif mq:
                 print("    [diag] matcher quality (last local video): no GT tracks in this clip", flush=True)
+            if mq:
+                # UNMATCHED query mask confidence -- see _matcher_quality_stats'
+                # docstring for why this matters: unmatched queries get no
+                # mask-loss supervision at all, so a high score here (or a
+                # large unmatched_frac_above_keep_threshold) means eval-time
+                # inference (which scores/keeps all 200 queries independently,
+                # no matcher involved) is likely flooding results with
+                # false-positive detections regardless of how good the
+                # matched queries look -- a strong candidate explanation for
+                # AP staying at/near 0 despite excellent matched-query IoU.
+                print(
+                    f"    [diag] UNMATCHED queries (n={mq['num_unmatched']}): "
+                    f"mask_confidence mean {mq['unmatched_mask_confidence_mean']:.4f}  "
+                    f"max {mq['unmatched_mask_confidence_max']:.4f}  "
+                    f"frac > keep_threshold({CONFIG.eval.keep_threshold}) "
+                    f"{mq['unmatched_frac_above_keep_threshold']:.4f}",
+                    flush=True,
+                )
+            if rolling_iou:
+                # Rolling MEAN over the last len(rolling_iou) matched videos
+                # (up to ROLLING_WINDOW) -- smooths over the noise in any
+                # single logged snapshot above (often just 1-2 matched
+                # queries per video), so a claim like "IoU is trending down"
+                # can be checked against many more matched-query observations
+                # than a handful of chat-pasted log lines.
+                print(
+                    f"    [diag] rolling matched-query stats (last {len(rolling_iou)} matched videos): "
+                    f"IoU(mean) {sum(rolling_iou) / len(rolling_iou):.4f}  "
+                    f"mask_confidence(mean) {sum(rolling_mask_confidence) / len(rolling_mask_confidence):.4f}",
+                    flush=True,
+                )
 
         if is_main and checkpoint_every and step > 0 and step % checkpoint_every == 0:
             _save_checkpoint(raw_model, optimizer, scheduler, step, output_dir)

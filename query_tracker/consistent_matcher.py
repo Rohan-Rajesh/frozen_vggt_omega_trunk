@@ -39,6 +39,18 @@ range(batch_size)` loop below runs once in practice. It's written
 batch-general rather than hardcoded to B=1 so it keeps working unchanged if
 QueryTracker is later changed to batch multiple videos per forward call --
 but that's not exercised today.
+
+No classification cost. Matching cost is cost_mask + cost_dice only --
+class_head (and any class-based matching cost) was removed entirely (see
+query_head.py's module docstring): this is binary object SELECTION, not
+multi-class recognition, and a learned classifier repeatedly, reproducibly
+collapsed to predicting no-object for every query regardless of input under
+this task's severe query imbalance. Which query represents "an object" vs
+"no object" is now decided purely by mask quality (see postprocess.py's
+mask_confidence_scores), so matching only needs to find the best mask
+alignment, not weigh in a class-probability term at all. `targets[b][
+"labels"]` is accepted for backward API compatibility (VideoSetCriterion/
+callers still pass it) but is UNUSED here.
 """
 
 import torch
@@ -55,14 +67,13 @@ class ConsistentHungarianMatcher(nn.Module):
 
     def __init__(
         self,
-        cost_class: float = CONFIG.matcher.cost_class,
         cost_mask: float = CONFIG.matcher.cost_mask,
         cost_dice: float = CONFIG.matcher.cost_dice,
         num_points: int = CONFIG.matcher.num_points,
     ):
         super().__init__()
         self.frame_matcher = FrameHungarianMatcher(
-            cost_class=cost_class, cost_mask=cost_mask, cost_dice=cost_dice, num_points=num_points
+            cost_mask=cost_mask, cost_dice=cost_dice, num_points=num_points
         )
 
     @staticmethod
@@ -89,14 +100,11 @@ class ConsistentHungarianMatcher(nn.Module):
     def forward(self, outputs: dict, targets: list[dict]) -> list[tuple[torch.Tensor, torch.Tensor]]:
         """
         Args:
-            outputs: dict with
-                "class_logits": (B, T, num_queries, num_classes)
-                "mask_logits":  (B, T, num_queries, H, W)
+            outputs: dict with "mask_logits": (B, T, num_queries, H, W)
             targets: list of length B (one per clip), each a dict with
-                "labels": (num_gts,) int64 class labels
-                "masks":  (num_gts, T, H, W) float/bool masks, ALREADY at
-                          mask_logits' (H, W) resolution (see module
-                          docstring -- downsampling is the caller's job)
+                "masks": (num_gts, T, H, W) float/bool masks, ALREADY at
+                         mask_logits' (H, W) resolution (see module
+                         docstring -- downsampling is the caller's job)
 
         Returns:
             List of length B of (pred_idx, gt_idx) int64 tensors: one
@@ -104,13 +112,11 @@ class ConsistentHungarianMatcher(nn.Module):
             first-appearance frame. Query indices already claimed by an
             earlier-appearing track are excluded from later matches.
         """
-        class_logits = outputs["class_logits"]
         mask_logits = outputs["mask_logits"]
 
         results = []
-        for b in range(class_logits.shape[0]):
+        for b in range(mask_logits.shape[0]):
             gt_masks = targets[b]["masks"]  # (num_gts, T, H, W)
-            gt_labels = targets[b]["labels"]  # (num_gts,)
 
             frame_to_gts = self._first_appearance_frames(gt_masks)
             need_match_frames = sorted(frame_to_gts.keys())
@@ -128,9 +134,7 @@ class ConsistentHungarianMatcher(nn.Module):
                 # first frame (used_query_idx empty) this is a no-op and the
                 # result is identical to a plain FrameHungarianMatcher call.
                 pred_idx, gt_idx = self._match_excluding(
-                    class_logits[b, f], mask_logits[b, f],
-                    gt_labels[used_gt], gt_masks[used_gt, f],
-                    used_query_idx,
+                    mask_logits[b, f], gt_masks[used_gt, f], used_query_idx,
                 )
 
                 used_query_idx.extend(pred_idx.tolist())
@@ -146,9 +150,7 @@ class ConsistentHungarianMatcher(nn.Module):
 
     def _match_excluding(
         self,
-        frame_class_logits: torch.Tensor,
         frame_mask_logits: torch.Tensor,
-        labels: torch.Tensor,
         masks: torch.Tensor,
         forbidden_query_idx: list[int],
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -157,16 +159,7 @@ class ConsistentHungarianMatcher(nn.Module):
         pinning requires re-solving the LSAP once earlier frames have
         claimed some query slots -- a plain FrameHungarianMatcher call has no
         way to forbid rows."""
-        num_queries, num_classes = frame_class_logits.shape
-        out_prob = frame_class_logits.softmax(-1)
-        tgt_ids = labels.to(torch.int64)
-
-        valid_mask = (tgt_ids >= 0) & (tgt_ids < num_classes)
-        safe_tgt_ids = tgt_ids.clone()
-        safe_tgt_ids[~valid_mask] = 0
-        cost_class = -out_prob[:, safe_tgt_ids]
-        if (~valid_mask).any():
-            cost_class[:, ~valid_mask] = 0.0
+        num_queries = frame_mask_logits.shape[0]
 
         out_mask = frame_mask_logits.unsqueeze(1)  # (num_queries, 1, H, W)
         tgt_mask = masks.to(out_mask).unsqueeze(1)  # (num_gts, 1, H, W)
@@ -185,11 +178,7 @@ class ConsistentHungarianMatcher(nn.Module):
             cost_mask = batch_sigmoid_ce_loss(out_mask, tgt_mask)
             cost_dice = batch_dice_loss(out_mask, tgt_mask)
 
-        C = (
-            self.frame_matcher.cost_mask * cost_mask
-            + self.frame_matcher.cost_class * cost_class
-            + self.frame_matcher.cost_dice * cost_dice
-        )
+        C = self.frame_matcher.cost_mask * cost_mask + self.frame_matcher.cost_dice * cost_dice
         C = C.reshape(num_queries, -1).cpu()
         if forbidden_query_idx:
             C[forbidden_query_idx, :] = 1e6
@@ -199,3 +188,4 @@ class ConsistentHungarianMatcher(nn.Module):
             torch.as_tensor(pred_idx, dtype=torch.int64),
             torch.as_tensor(gt_idx, dtype=torch.int64),
         )
+

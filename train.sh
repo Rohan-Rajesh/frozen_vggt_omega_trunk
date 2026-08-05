@@ -1,8 +1,8 @@
 #!/bin/bash
 #SBATCH --job-name=vggt
 #SBATCH --account=krishna
-#SBATCH --partition=gpu-l40s
-#SBATCH --gres=gpu:l40s:4
+#SBATCH --partition=gpu-a40
+#SBATCH --gres=gpu:a40:4
 #SBATCH --cpus-per-task=16
 #SBATCH --mem=320G
 #SBATCH --time=24:00:00
