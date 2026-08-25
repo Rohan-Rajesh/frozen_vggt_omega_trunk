@@ -3,7 +3,9 @@ import torch
 from vggt_omega.models.aggregator import Aggregator
 
 
-def frames_to_patch_tokens(aggregator: Aggregator, images: torch.Tensor) -> torch.Tensor:
+def frames_to_patch_tokens(
+    aggregator: Aggregator, images: torch.Tensor, return_aggregator_outputs: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor | None], int]:
     """Run the aggregator on a batch of frames and return patch tokens only.
 
     Runs `images` through `aggregator`, takes the final cached layer, and
@@ -12,10 +14,19 @@ def frames_to_patch_tokens(aggregator: Aggregator, images: torch.Tensor) -> torc
     Args:
         aggregator: An `Aggregator` instance (weights already loaded by the caller).
         images: `(B, T, 3, H, W)` or `(T, 3, H, W)` preprocessed frame batch.
+        return_aggregator_outputs: if True, also returns the raw
+            `(aggregated_tokens_list, patch_token_start)` the aggregator
+            itself produced, so a caller that ALSO needs camera_head/
+            dense_head outputs (see query_tracker/query_tracker.py's
+            depth/pose plumbing for the temporal-consistency loss) can feed
+            them those cached layers directly instead of running a second,
+            duplicate aggregator forward pass just to get them.
 
     Returns:
         Patch tokens of shape `(B, T, N, C)`, where `N` is the number of
-        patches per frame and `C = 2 * aggregator embed_dim`.
+        patches per frame and `C = 2 * aggregator embed_dim`. If
+        `return_aggregator_outputs`, returns `(patch_tokens,
+        aggregated_tokens_list, patch_token_start)` instead.
 
     Uses `torch.no_grad()`, not `torch.inference_mode()`: the aggregator
     itself never needs a backward pass (its params are frozen wherever this
@@ -39,4 +50,9 @@ def frames_to_patch_tokens(aggregator: Aggregator, images: torch.Tensor) -> torc
         if final_tokens is None:
             raise ValueError("Aggregator did not cache the final layer.")
 
-        return final_tokens[:, :, patch_token_start:].contiguous()
+        patch_tokens = final_tokens[:, :, patch_token_start:].contiguous()
+
+    if return_aggregator_outputs:
+        return patch_tokens, aggregated_tokens_list, patch_token_start
+    return patch_tokens
+

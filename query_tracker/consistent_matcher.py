@@ -40,15 +40,14 @@ batch-general rather than hardcoded to B=1 so it keeps working unchanged if
 QueryTracker is later changed to batch multiple videos per forward call --
 but that's not exercised today.
 
-No classification cost. Matching cost is cost_mask + cost_dice only --
-class_head (and any class-based matching cost) was removed entirely (see
-query_head.py's module docstring): this is binary object SELECTION, not
-multi-class recognition, and a learned classifier repeatedly, reproducibly
-collapsed to predicting no-object for every query regardless of input under
-this task's severe query imbalance. Which query represents "an object" vs
-"no object" is now decided purely by mask quality (see postprocess.py's
-mask_confidence_scores), so matching only needs to find the best mask
-alignment, not weigh in a class-probability term at all. `targets[b][
+No classification cost, even though QueryHead has a class_head again (see
+query_head.py's module docstring, "CLASS_HEAD, TAKE TWO"). Matching cost is
+still cost_mask + cost_dice only: matching decides WHICH query represents
+WHICH GT track (a mask-alignment question), while the classifier's job is
+the separate keep/discard decision at inference and its own supervised loss
+during training (criterion.py's loss_labels) -- there's no reason for the
+classifier's (still-training, not-yet-reliable-early-on) output to
+influence which query gets assigned a track in the first place. `targets[b][
 "labels"]` is accepted for backward API compatibility (VideoSetCriterion/
 callers still pass it) but is UNUSED here.
 """

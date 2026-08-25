@@ -12,13 +12,18 @@ train_net_video.py setup:
   (lr=0) for steps [0, 500], warm up linearly over [500, 1500], then
   poly-decay for the remainder.
 
-No class_head. Earlier versions of this file split class_head into its own
-param group with a much stronger dedicated weight_decay, to fight class_head
-weight/logit magnitude growing unboundedly. class_head was removed from the
-model entirely instead (see query_head.py's and criterion.py's module
-docstrings for the full collapse investigation) -- there is no classifier
-left to regularize, so that param group and CONFIG.optim.
-class_head_weight_decay are both gone.
+class_head (QueryHead.class_head, reintroduced -- see query_head.py's and
+criterion.py's module docstrings, "CLASS_HEAD, TAKE TWO"/"CLASSIFIER, TAKE
+TWO") falls into the same flat non-backbone param group as every other
+QueryHead submodule, no dedicated param group or weight_decay override. An
+EARLIER, differently-scoped class_head needed a dedicated stronger
+weight_decay to fight unbounded weight/logit growth and still collapsed to
+predicting no-object regardless -- that param group (and CONFIG.optim.
+class_head_weight_decay) was removed along with that class_head. The new
+class_head is conditioned on mask-derived stats specifically so it can't
+repeat that collapse (see query_head.py's module docstring), so there's no
+evidence yet that it needs special-cased regularization; revisit only if a
+real run shows otherwise.
 
 IMPORTANT -- current scope: the aggregator is frozen by default in
 QueryTracker (requires_grad=False) and is being kept that way for now, so

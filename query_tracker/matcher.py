@@ -16,9 +16,11 @@ Three deliberate deviations from the original:
    reuses that frame's matched query index instead of re-matching. So masks
    here are (N, H, W): one frame, no T axis.
 
-3. No classification cost. There is no class_head/pred_logits in this model
-   at all (see query_head.py's module docstring) -- matching cost is
-   cost_mask + cost_dice only.
+3. No classification cost, even though QueryHead has a class_head (see
+   query_head.py's module docstring, "CLASS_HEAD, TAKE TWO") -- matching
+   cost is cost_mask + cost_dice only, deciding which query represents which
+   GT track by mask alignment; the classifier's keep/discard decision is a
+   separate concern (see consistent_matcher.py's module docstring).
 """
 
 import torch

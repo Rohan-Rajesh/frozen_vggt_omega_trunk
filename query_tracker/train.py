@@ -1,10 +1,12 @@
 """
 Training loop for QueryTracker: frozen VGGT-Omega aggregator + QueryHead,
 trained with VideoSetCriterion (mask BCE + mask dice for matched queries,
-plus an empty-mask BCE for unmatched queries -- no classification loss, no
-class_head, see query_head.py's and criterion.py's module docstrings),
-matched via ConsistentHungarianMatcher, and the AdamW + two-stage
-warmup-poly schedule from query_tracker/optim.py.
+an empty-mask BCE for unmatched queries, and a binary classification loss
+for QueryHead.class_head -- see query_head.py's and criterion.py's module
+docstrings, "CLASS_HEAD, TAKE TWO"/"CLASSIFIER, TAKE TWO", for why a
+classifier was reintroduced and scoped differently from the original
+removed one), matched via ConsistentHungarianMatcher, and the AdamW +
+two-stage warmup-poly schedule from query_tracker/optim.py.
 
 Gradient accumulation, not true batching
 -----------------------------------------
@@ -68,6 +70,7 @@ import argparse
 import datetime
 import os
 import time
+import warnings
 from collections import deque
 
 import torch
@@ -80,8 +83,8 @@ from query_tracker.criterion import VideoSetCriterion, downsample_masks
 from query_tracker.consistent_matcher import ConsistentHungarianMatcher
 from query_tracker.eval import run_evaluation
 from query_tracker.optim import build_optimizer, build_scheduler
-from query_tracker.postprocess import mask_confidence_scores
-from query_tracker.query_tracker import QueryTracker
+from query_tracker.postprocess import classifier_scores, mask_confidence_scores
+from query_tracker.query_tracker import _FROZEN_SUBMODULE_PREFIXES, QueryTracker
 from query_tracker.ytvis_dataloader import YTVISDataset, collate_fn
 
 
@@ -121,7 +124,19 @@ def _setup_distributed(device: torch.device) -> tuple[int, int, int]:
             )
 
     backend = "nccl" if device.type == "cuda" else "gloo"
-    dist.init_process_group(backend=backend)
+    # Default NCCL collective timeout (10 min) is far too short for this
+    # training loop's actual usage: periodic eval (see _run_periodic_eval's
+    # call site) runs ONLY on rank 0, while every other rank waits at the
+    # _barrier() right after it -- on a large validation set (e.g. LVIS's
+    # ~19626-video val split, single-process, unbatched, multi-hour), that
+    # wait routinely exceeds 10 minutes, and the NCCL watchdog aborts the
+    # whole job with an ALLREDUCE/barrier timeout (seen in practice: a job
+    # killed by SIGABRT partway through iteration 33049's eval barrier).
+    # A long fixed timeout is safe here since it only bounds how long a
+    # genuinely-hung run keeps consuming GPU allocation before failing, not
+    # normal per-step training latency (each individual training step's own
+    # collectives -- DDP gradient sync -- complete in well under a second).
+    dist.init_process_group(backend=backend, timeout=datetime.timedelta(hours=6))
     if device.type == "cuda":
         torch.cuda.set_device(local_rank)
     return rank, local_rank, world_size
@@ -162,32 +177,22 @@ def _matcher_quality_stats(matcher: torch.nn.Module, outputs: dict, targets: lis
     """Runs the SAME matcher call criterion.forward makes internally (cheap,
     @torch.no_grad(), no side effects) purely for diagnostics: how good are
     the query<->GT assignments the matcher is actually producing (mask cost/
-    dice cost only, see consistent_matcher.py -- no classification cost,
-    this model has no class_head)? Also reports each matched query's own
-    mask_confidence_scores value (see postprocess.py) -- the mask-quality
-    signal that now drives keep/discard at inference, in place of a
-    classifier -- so a poor confidence score on a genuinely well-matched
-    (high-IoU) query is directly visible as a training-health signal, the
-    same role class_head's real_class_prob used to play before it was
-    removed entirely (see criterion.py's module docstring for that history).
+    dice cost only, see consistent_matcher.py -- matching itself stays
+    mask-only even with the classifier back, see that module's docstring)?
 
-    ALSO reports mask_confidence_scores for the UNMATCHED queries (every
-    query NOT assigned a GT track this clip -- the vast majority, ~198-199
-    of 200). These queries get NO mask-loss gradient (loss_masks only
-    supervises matched queries), so nothing ever explicitly trains them
-    toward "predict nothing here" -- unlike the old class_head design, where
-    an unmatched query was explicitly labeled no-object and trained toward
-    it. If mask_head's weights generalize a "sharp, confident-looking mask"
-    STYLE from training on matched queries, an unmatched query could produce
-    a confident (by mask_confidence_scores' definition -- internally
-    consistent thresholded region) but MEANINGLESS mask, since nothing
-    constrains WHERE that confidence points for a query that was never a
-    real target. At inference (postprocess.py), every one of the 200 queries
-    is scored and kept independently, with NO matcher involved at all -- if
-    unmatched queries are commonly high-confidence, this would flood eval
-    with false-positive detections and could fully explain AP=0.000 despite
-    excellent matched-query IoU/confidence during training. See the
-    class-collapse investigation in memory.
+    Reports BOTH mask_confidence_scores (postprocess.py -- one of the
+    classifier's own input features) AND classifier_scores (postprocess.py
+    -- QueryHead.class_head's actual sigmoid output, what keep_threshold
+    gates on at inference, see "CLASS_HEAD, TAKE TWO"/"CLASSIFIER, TAKE TWO"
+    in query_head.py's/criterion.py's module docstrings) for both matched
+    and unmatched queries. A poor classifier_score on a genuinely
+    well-matched (high-IoU) query is a training-health red flag; a high
+    classifier_score on UNMATCHED queries (the vast majority) would mean
+    eval-time inference (which scores/keeps every query independently, no
+    matcher involved) is flooding results with false positives regardless
+    of matched-query quality -- the exact failure mode that motivated
+    reintroducing a classifier at all (see the class-collapse investigation
+    in memory).
 
     Returns {} if the clip has zero GT tracks (nothing to match).
     """
@@ -199,21 +204,26 @@ def _matcher_quality_stats(matcher: torch.nn.Module, outputs: dict, targets: lis
     pred_idx, gt_idx = indices[0]
 
     all_mask_logits = outputs["mask_logits"][0]  # (T, num_queries, H, W)
+    all_class_logits = outputs["class_logits"][0]  # (T, num_queries)
     num_queries = all_mask_logits.shape[1]
     all_confidence = mask_confidence_scores(all_mask_logits, mask_threshold=0.5)  # (num_queries,)
+    all_class_score = classifier_scores(all_class_logits)  # (num_queries,)
 
     unmatched_mask = torch.ones(num_queries, dtype=torch.bool, device=all_confidence.device)
     if pred_idx.numel() > 0:
         unmatched_mask[pred_idx] = False
     unmatched_confidence = all_confidence[unmatched_mask]  # (num_queries - num_matched,)
+    unmatched_class_score = all_class_score[unmatched_mask]
 
     stats = {
         "num_unmatched": int(unmatched_mask.sum()),
         "unmatched_mask_confidence_mean": unmatched_confidence.mean().item() if unmatched_confidence.numel() else float("nan"),
         "unmatched_mask_confidence_max": unmatched_confidence.max().item() if unmatched_confidence.numel() else float("nan"),
+        "unmatched_class_score_mean": unmatched_class_score.mean().item() if unmatched_class_score.numel() else float("nan"),
+        "unmatched_class_score_max": unmatched_class_score.max().item() if unmatched_class_score.numel() else float("nan"),
         "unmatched_frac_above_keep_threshold": (
-            (unmatched_confidence > CONFIG.eval.keep_threshold).float().mean().item()
-            if unmatched_confidence.numel() else float("nan")
+            (unmatched_class_score > CONFIG.eval.keep_threshold).float().mean().item()
+            if unmatched_class_score.numel() else float("nan")
         ),
     }
 
@@ -230,6 +240,7 @@ def _matcher_quality_stats(matcher: torch.nn.Module, outputs: dict, targets: lis
     iou = torch.where(union > 0, intersection / union, torch.zeros_like(union))
 
     confidence = mask_confidence_scores(pred_mask_logits, mask_threshold=0.5)  # (num_matched,)
+    matched_class_score = all_class_score[pred_idx]  # (num_matched,)
 
     stats.update({
         "num_matched": int(pred_idx.numel()),
@@ -237,21 +248,23 @@ def _matcher_quality_stats(matcher: torch.nn.Module, outputs: dict, targets: lis
         "iou_mean": iou.mean().item(),
         "iou_max": iou.max().item(),
         "matched_mask_confidence_mean": confidence.mean().item(),
+        "matched_class_score_mean": matched_class_score.mean().item(),
     })
     return stats
 
 
 def _mask_anneal_probs(step: int) -> list[float] | None:
     """Per-block P_mask list at this training step, or None if mask
-    annealing is disabled (CONFIG.mask_annealing.enabled=False) -- see
-    query_head.py's run_l2_blocks (attn_mask_probs=None skips masking
-    entirely, including the extra per-block mask-head forward passes)."""
+    annealing is disabled or every block has fully decayed to zero -- see
+    query_head.py's run_l2_blocks (attn_mask_probs=None skips masking,
+    intermediate mask-head calls, and auxiliary outputs entirely)."""
     if not CONFIG.mask_annealing.enabled:
         return None
-    return [
+    probs = [
         _mask_anneal_prob(start, step, end, CONFIG.mask_annealing.poly_power)
         for start, end in zip(CONFIG.mask_annealing.start_iters, CONFIG.mask_annealing.end_iters)
     ]
+    return None if all(prob == 0.0 for prob in probs) else probs
 
 
 def train(
@@ -269,18 +282,81 @@ def train(
     log_every: int = CONFIG.train.log_every,
     checkpoint_every: int = CONFIG.train.checkpoint_every,
     eval_every: int = CONFIG.train.eval_every,
+    resume_checkpoint: str | None = None,
+    finetune_checkpoint: str | None = None,
+    finetune_iters: int = CONFIG.train.finetune_iters,
+    finetune_lr: float = CONFIG.optim.finetune_lr,
+    freeze_mask_branch: bool = False,
+    discard_class_head: bool = False,
+    use_dense_head_for_masks: bool = False,
 ) -> None:
+    if resume_checkpoint and finetune_checkpoint:
+        raise ValueError("--resume-checkpoint and --finetune-checkpoint are mutually exclusive")
+    if discard_class_head and not finetune_checkpoint:
+        raise ValueError("--discard-class-head requires --finetune-checkpoint")
+    if discard_class_head and freeze_mask_branch:
+        raise ValueError(
+            "--discard-class-head and --freeze-mask-branch are contradictory: discarding "
+            "class_head's warm-started weights only makes sense if it's actually trainable "
+            "(freeze_mask_branch leaves class_head trainable, but pairing this with a freshly-"
+            "reset class_head on TOP of a frozen mask branch defeats the point of freezing -- "
+            "the mask branch would still get zero benefit from Stage 2 data either way, so just "
+            "use --freeze-mask-branch alone without discarding class_head in that case)."
+        )
+    if finetune_checkpoint:
+        if finetune_iters <= 0:
+            raise ValueError("finetune_iters must be positive")
+        if finetune_lr <= 0:
+            raise ValueError("finetune_lr must be positive")
+        # Fine-tuning is a new short run, not continuation of the old global
+        # step/LR schedule.
+        max_iters = finetune_iters
+
     device = torch.device(device)
     rank, local_rank, world_size = _setup_distributed(device)
     is_main = rank == 0
     if device.type == "cuda" and world_size > 1:
         device = torch.device("cuda", local_rank)
 
+    # See query_tracker.py's module docstring, "OPTIONAL DEPTH/POSE", and
+    # criterion.py's, "TEMPORAL CONSISTENCY": camera_head/dense_head (and
+    # the resulting per-frame depth/extrinsics/intrinsics attached to
+    # targets below) are only built/computed when loss_temporal_consistency
+    # is actually going to be used -- every other run pays zero overhead.
+    # dense_head is ALSO built (shared, no duplicate construction) when
+    # use_dense_head_for_masks is set -- see query_tracker.py's forward()
+    # and query_head.py's module docstring, "DEPTH-FUSED MASK PREDICTION".
+    compute_geometry = "temporal" in CONFIG.criterion.losses
     raw_model = QueryTracker(
         checkpoint_path=vggt_checkpoint_path,
         patch_size=patch_size,
-        query_head_checkpoint_path=videomt_checkpoint_path or None,
+        # Full model checkpoints supersede the VidEoMT-only warm start.
+        query_head_checkpoint_path=(
+            None if (resume_checkpoint or finetune_checkpoint)
+            else (videomt_checkpoint_path or None)
+        ),
+        compute_geometry=compute_geometry,
+        use_dense_head_for_masks=use_dense_head_for_masks,
     ).to(device)
+    if finetune_checkpoint:
+        _load_finetune_checkpoint(
+            raw_model,
+            finetune_checkpoint,
+            device,
+            verbose=is_main,
+            discard_class_head=discard_class_head,
+        )
+    if freeze_mask_branch:
+        # Class-head-only fine-tune stage: freeze everything upstream of
+        # class_head (q/query_updater/blocks/mask_head/upscale), leaving only
+        # class_head trainable. build_optimizer's get_llrd_param_groups
+        # already filters by requires_grad, so this alone is sufficient to
+        # exclude the frozen params from optimization -- no optimizer changes
+        # needed. Must run before build_optimizer() below.
+        raw_model.freeze_mask_branch()
+        if is_main:
+            print("freeze_mask_branch: query_head.q/query_updater/blocks/mask_head/upscale "
+                  "frozen; only class_head remains trainable")
 
     model = raw_model
     if world_size > 1:
@@ -294,7 +370,10 @@ def train(
     # see query_head.py's run_l2_blocks/forward. VideoSetCriterion needs this
     # count upfront to build its default weight_dict (CONFIG.criterion.
     # aux_loss_weight applied to every aux layer's loss terms).
-    num_aux_layers = (CONFIG.model.l2_depth - 1) if CONFIG.mask_annealing.enabled else 0
+    # A mature checkpoint should not replay the initial mask-annealing
+    # curriculum during a short fine-tune.
+    use_mask_annealing = CONFIG.mask_annealing.enabled and not finetune_checkpoint
+    num_aux_layers = (CONFIG.model.l2_depth - 1) if use_mask_annealing else 0
     matcher = ConsistentHungarianMatcher()
     criterion = VideoSetCriterion(matcher=matcher, num_aux_layers=num_aux_layers).to(device)
 
@@ -351,15 +430,28 @@ def train(
         drop_last=True,
     )
 
-    optimizer = build_optimizer(raw_model)
+    optimizer = build_optimizer(
+        raw_model,
+        base_lr=finetune_lr if finetune_checkpoint else CONFIG.optim.base_lr,
+    )
     scheduler = build_scheduler(optimizer, max_iters=max_iters)
+    step = 0
+    if resume_checkpoint:
+        step = _load_training_checkpoint(
+            raw_model,
+            optimizer,
+            scheduler,
+            resume_checkpoint,
+            device,
+            verbose=is_main,
+        )
 
     # effective_batch_size is GLOBAL (total videos per optimizer.step across
     # all ranks); each rank accumulates its own share, see _split_window_size.
     local_window_size = _split_window_size(effective_batch_size, world_size, rank)
 
     data_iter = _infinite(dataloader, sampler)
-    step = 0
+    run_start_step = step
     train_start = time.perf_counter()
 
     # Rolling window of matched-query IoU/mask_confidence readings, ACROSS
@@ -394,13 +486,14 @@ def train(
         optimizer.zero_grad(set_to_none=True)
         window_losses = {k: 0.0 for k in criterion.weight_dict}
         last_mask_logits = None
+        last_class_logits = None
         last_match_quality = {}
 
         # Per-block P_mask for EoMT-style masked attention/deep supervision,
         # fixed for this whole optimizer step (recomputed only once per
         # step, not per video in the window) -- see mask-annealing design
         # notes in memory and _mask_anneal_probs above.
-        attn_mask_probs = _mask_anneal_probs(step)
+        attn_mask_probs = _mask_anneal_probs(step) if use_mask_annealing else None
 
         # Pass 2: one forward+backward per LOCAL video, sharing the
         # GLOBAL normalizer. DDP syncs gradients (all-reduce) automatically
@@ -418,7 +511,19 @@ def train(
             with sync_context:
                 outputs = model(sample["image"], patch_h, patch_w, attn_mask_probs=attn_mask_probs)
                 last_mask_logits = outputs["mask_logits"].detach()
+                last_class_logits = outputs["class_logits"].detach()
                 targets = [{"masks": sample["masks"]}]
+                # See criterion.py's loss_temporal_consistency -- only
+                # present in `outputs` when this QueryTracker was built with
+                # compute_geometry=True (see above). Squeeze away the batch
+                # dim (B=1 in practice, see QueryTracker.forward's
+                # docstring) AND depth's trailing singleton channel dim
+                # (DenseHead returns (B, T, H, W, 1)) so targets[0]["depth"]
+                # is a clean (T, H, W), matching that loss's docstring.
+                if compute_geometry:
+                    targets[0]["depth"] = outputs["depth"][0, ..., 0].detach()
+                    targets[0]["extrinsics"] = outputs["extrinsics"][0].detach()
+                    targets[0]["intrinsics"] = outputs["intrinsics"][0].detach()
 
                 if is_last_in_window:
                     last_match_quality = _matcher_quality_stats(matcher, outputs, targets)
@@ -446,12 +551,10 @@ def train(
             [p for p in raw_model.parameters() if p.requires_grad], max_norm=CONFIG.optim.grad_clip_max_norm
         )
 
-        # mask_head diagnostics, captured BEFORE optimizer.step() (which would
-        # otherwise update the weights out from under this snapshot). No
-        # class_head anymore (see criterion.py's module docstring) -- these
-        # track mask_head (the sole remaining prediction head) instead, for
-        # the same "is training actually progressing" visibility class_head's
-        # diagnostics used to provide.
+        # mask_head/class_head diagnostics, captured BEFORE optimizer.step()
+        # (which would otherwise update the weights out from under this
+        # snapshot) -- "is training actually progressing" visibility for
+        # both prediction heads.
         mask_head_weight_norm = sum(
             p.detach().norm().item() ** 2 for p in raw_model.query_head.mask_head.parameters()
         ) ** 0.5
@@ -460,6 +563,24 @@ def train(
             for p in raw_model.query_head.mask_head.parameters()
             if p.grad is not None
         ) ** 0.5
+        class_head_weight_norm = sum(
+            p.detach().norm().item() ** 2 for p in raw_model.query_head.class_head.parameters()
+        ) ** 0.5
+        class_head_grad_norm = sum(
+            p.grad.detach().norm().item() ** 2
+            for p in raw_model.query_head.class_head.parameters()
+            if p.grad is not None
+        ) ** 0.5
+        class_head_query_proj_norm = (
+            raw_model.query_head.class_head.query_proj.weight.detach().norm().item()
+            if hasattr(raw_model.query_head.class_head, "query_proj")
+            else float("nan")
+        )
+        class_head_stats_proj_norm = (
+            raw_model.query_head.class_head.stats_proj.weight.detach().norm().item()
+            if hasattr(raw_model.query_head.class_head, "stats_proj")
+            else float("nan")
+        )
         # query_updater is a plain Linear applied to Q_{t-1} in fuse_queries
         # (Q_t^F = query_updater(Q_{t-1}) + Q^lrn) -- its bias is a candidate
         # source of a growing shared/DC component in output_queries: a
@@ -477,8 +598,13 @@ def train(
             diag_min, diag_mean, diag_max = (
                 mask_confidences.min().item(), mask_confidences.mean().item(), mask_confidences.max().item()
             )
+            class_scores = classifier_scores(last_class_logits[0])
+            class_diag_min, class_diag_mean, class_diag_max = (
+                class_scores.min().item(), class_scores.mean().item(), class_scores.max().item()
+            )
         else:
             diag_min = diag_mean = diag_max = float("nan")
+            class_diag_min = class_diag_mean = class_diag_max = float("nan")
 
         optimizer.step()
         scheduler.step()
@@ -493,7 +619,7 @@ def train(
             lr = optimizer.param_groups[0]["lr"]
             total_loss = sum(window_losses.values())
             elapsed = time.perf_counter() - train_start
-            per_iter = elapsed / (step + 1)
+            per_iter = elapsed / (step - run_start_step + 1)
             eta = datetime.timedelta(seconds=int(per_iter * (max_iters - step - 1)))
             aux_loss_total = sum(v for k, v in window_losses.items() if "_aux_" in k)
             print(
@@ -503,6 +629,7 @@ def train(
                 f"loss_dice {window_losses['loss_dice']:.4f}  "
                 f"loss_empty_mask {window_losses['loss_empty_mask']:.4f}  "
                 f"loss_empty_mask_peak {window_losses['loss_empty_mask_peak']:.4f}  "
+                f"loss_class {window_losses['loss_class']:.4f}  "
                 f"loss_aux_total {aux_loss_total:.4f}  "
                 f"lr {lr:.3e}  "
                 f"world_size {world_size}",
@@ -516,6 +643,15 @@ def train(
                 f"grad_norm {mask_head_grad_norm:.6f}  "
                 f"mask_confidence(min/mean/max on last local video) "
                 f"{diag_min:.4f}/{diag_mean:.4f}/{diag_max:.4f}",
+                flush=True,
+            )
+            print(
+                f"    [diag] class_head weight_norm {class_head_weight_norm:.4f}  "
+                f"grad_norm {class_head_grad_norm:.6f}  "
+                f"query_proj_w_norm {class_head_query_proj_norm:.4f}  "
+                f"stats_proj_w_norm {class_head_stats_proj_norm:.4f}  "
+                f"classifier_score(min/mean/max on last local video) "
+                f"{class_diag_min:.4f}/{class_diag_mean:.4f}/{class_diag_max:.4f}",
                 flush=True,
             )
             oq = last_output_queries_stats
@@ -546,25 +682,26 @@ def train(
                 print(
                     f"    [diag] matcher quality (last local video): num_matched {mq['num_matched']}  "
                     f"IoU(min/mean/max) {mq['iou_min']:.4f}/{mq['iou_mean']:.4f}/{mq['iou_max']:.4f}  "
-                    f"matched-query mask_confidence(mean) {mq['matched_mask_confidence_mean']:.4f}",
+                    f"matched-query mask_confidence(mean) {mq['matched_mask_confidence_mean']:.4f}  "
+                    f"classifier_score(mean) {mq['matched_class_score_mean']:.4f}",
                     flush=True,
                 )
             elif mq:
                 print("    [diag] matcher quality (last local video): no GT tracks in this clip", flush=True)
             if mq:
-                # UNMATCHED query mask confidence -- see _matcher_quality_stats'
-                # docstring for why this matters: unmatched queries get no
-                # mask-loss supervision at all, so a high score here (or a
+                # UNMATCHED query classifier score -- see _matcher_quality_stats'
+                # docstring for why this matters: a high score here (or a
                 # large unmatched_frac_above_keep_threshold) means eval-time
-                # inference (which scores/keeps all 200 queries independently,
-                # no matcher involved) is likely flooding results with
+                # inference (which scores/keeps every query independently, no
+                # matcher involved) is likely flooding results with
                 # false-positive detections regardless of how good the
-                # matched queries look -- a strong candidate explanation for
-                # AP staying at/near 0 despite excellent matched-query IoU.
+                # matched queries look.
                 print(
                     f"    [diag] UNMATCHED queries (n={mq['num_unmatched']}): "
                     f"mask_confidence mean {mq['unmatched_mask_confidence_mean']:.4f}  "
                     f"max {mq['unmatched_mask_confidence_max']:.4f}  "
+                    f"classifier_score mean {mq['unmatched_class_score_mean']:.4f}  "
+                    f"max {mq['unmatched_class_score_max']:.4f}  "
                     f"frac > keep_threshold({CONFIG.eval.keep_threshold}) "
                     f"{mq['unmatched_frac_above_keep_threshold']:.4f}",
                     flush=True,
@@ -649,6 +786,26 @@ def _run_periodic_eval(
     print(f"[eval @ iter {step}] {metrics_str}", flush=True)
 
 
+def _trainable_model_state(model: torch.nn.Module) -> dict[str, torch.Tensor]:
+    """model.state_dict() with aggregator.*/camera_head.*/dense_head.*
+    dropped -- all three are FROZEN (requires_grad=False, see
+    query_tracker.py's QueryTracker.__init__) and always reloadable from
+    the original VGGT-Omega checkpoint (vggt_checkpoint_path), so saving
+    them into every training checkpoint is pure waste: the aggregator alone
+    is a ~1B-parameter model, and camera_head/dense_head add a further
+    (smaller but non-trivial) DPT-style decoder on top. Confirmed via a
+    real run: checkpoint writes were failing with torch.save's zipfile
+    writer reporting an unexpected-position I/O error, consistent with
+    exhausting cluster disk quota -- every checkpoint was silently
+    including 3 fully-redundant frozen submodules the whole time.
+    Loading tolerates the resulting missing keys already (see
+    _load_compatible_model_state's allowed_obsolete_prefixes)."""
+    return {
+        key: value for key, value in model.state_dict().items()
+        if not key.startswith(_FROZEN_SUBMODULE_PREFIXES)
+    }
+
+
 def _save_checkpoint(
     model: torch.nn.Module,
     optimizer: torch.optim.Optimizer,
@@ -661,13 +818,184 @@ def _save_checkpoint(
     torch.save(
         {
             "step": step,
-            "model": model.state_dict(),
+            "model": _trainable_model_state(model),
             "optimizer": optimizer.state_dict(),
             "scheduler": scheduler.state_dict(),
         },
         path,
     )
     print(f"Saved checkpoint: {path}", flush=True)
+
+
+def _load_compatible_model_state(
+    model: torch.nn.Module,
+    checkpoint: dict,
+    checkpoint_path: str,
+    extra_allowed_missing_prefixes: tuple[str, ...] = (),
+) -> None:
+    """`aggregator.*`/`camera_head.*`/`dense_head.*` are allowed to be
+    MISSING -- _save_checkpoint deliberately excludes all three (see
+    _trainable_model_state) since they're FROZEN and always reloadable from
+    the original VGGT-Omega checkpoint, loaded separately inside
+    QueryTracker.__init__ itself, BEFORE this function ever runs. A
+    checkpoint saved before that exclusion existed may still CONTAIN these
+    keys (harmless -- load_state_dict just uses them) or, for camera_head/
+    dense_head specifically, predate compute_geometry existing at all
+    (also harmless -- see query_tracker.py's module docstring, "OPTIONAL
+    DEPTH/POSE"). "query_head.depth_fusion." is allowed missing for the
+    same reason: any checkpoint saved before use_dense_head_for_masks
+    existed (e.g. this project's existing SA-V/Nymeria checkpoints)
+    legitimately has no depth_fusion weights -- warm-starting one of those
+    into a use_dense_head_for_masks=True run leaves depth_fusion at its
+    fresh init (see query_head.py's zero-init-bias note) while every other
+    submodule loads normally. Any OTHER missing/unexpected key still fails
+    loudly.
+
+    extra_allowed_missing_prefixes: additional prefixes allowed to be
+    MISSING on top of the always-allowed ones above -- e.g.
+    _load_finetune_checkpoint's discard_class_head passes
+    ("query_head.class_head.",) here, since it deliberately strips those
+    keys from checkpoint["model"] before this function ever sees them."""
+    if "model" not in checkpoint:
+        raise ValueError(f"{checkpoint_path} has no 'model' state")
+
+    incompatible = model.load_state_dict(checkpoint["model"], strict=False)
+    allowed_obsolete_prefixes = (
+        _FROZEN_SUBMODULE_PREFIXES
+        + ("query_head.class_head.stats_norm.", "query_head.depth_fusion.")
+        + extra_allowed_missing_prefixes
+    )
+    missing = [
+        key for key in incompatible.missing_keys
+        if not key.startswith(allowed_obsolete_prefixes)
+    ]
+    unexpected = [
+        key for key in incompatible.unexpected_keys
+        if not key.startswith(allowed_obsolete_prefixes)
+    ]
+    if missing or unexpected:
+        raise RuntimeError(
+            f"Checkpoint {checkpoint_path} is incompatible with the current model. "
+            f"Missing keys: {missing}; unexpected keys: {unexpected}"
+        )
+
+
+def _load_finetune_checkpoint(
+    model: torch.nn.Module,
+    checkpoint_path: str,
+    device: torch.device,
+    verbose: bool = True,
+    discard_class_head: bool = False,
+) -> None:
+    """Load model weights only; optimizer, scheduler, and step stay fresh.
+
+    discard_class_head=True drops every "query_head.class_head." key from
+    the checkpoint's state dict BEFORE loading, so class_head falls back to
+    QueryHead's fresh random init (StatsConditionedClassHead's own
+    __init__, never touched by this checkpoint) while every other
+    submodule -- mask_head/upscale/blocks/q/query_updater -- still warm-
+    starts from the checkpoint normally. For a Stage 2 fine-tune whose
+    Stage 1 class_head learned a decision boundary from a broader/
+    mismatched source distribution (e.g. SA-V's general "is this a
+    trackable object" notion vs. a narrower "is this reconstructable"
+    target task), that inherited boundary is a bias to unlearn under noisy
+    Stage 2 pressure rather than a useful prior -- a fresh class_head
+    shaped ONLY by Stage 2's real positive/negative signal removes that
+    confound, while the mask branch still benefits from further Stage 2
+    training on domain-matched data. See _load_compatible_model_state's
+    allowed_obsolete_prefixes -- "query_head.class_head.stats_norm." is
+    already always-allowed-missing for an unrelated reason (a renamed
+    buffer), this reuses the same missing-keys-are-OK mechanism for a much
+    larger, deliberate prefix set."""
+    checkpoint = torch.load(checkpoint_path, map_location=device)
+    if discard_class_head:
+        checkpoint = dict(checkpoint)
+        discarded = [k for k in checkpoint["model"] if k.startswith("query_head.class_head.")]
+        checkpoint["model"] = {
+            k: v for k, v in checkpoint["model"].items() if k not in discarded
+        }
+        if verbose:
+            print(
+                f"discard_class_head: dropped {len(discarded)} query_head.class_head.* key(s) "
+                f"from the checkpoint -- class_head will use its fresh random init instead.",
+                flush=True,
+            )
+    _load_compatible_model_state(
+        model, checkpoint, checkpoint_path,
+        extra_allowed_missing_prefixes=("query_head.class_head.",) if discard_class_head else (),
+    )
+    if verbose:
+        print(
+            f"Fine-tune warm start from {checkpoint_path} "
+            f"(source_step={checkpoint.get('step', '?')}): model weights restored; "
+            "optimizer/scheduler/step reset.",
+            flush=True,
+        )
+
+
+def _load_training_checkpoint(
+    model: torch.nn.Module,
+    optimizer: torch.optim.Optimizer,
+    scheduler: torch.optim.lr_scheduler.LRScheduler,
+    checkpoint_path: str,
+    device: torch.device,
+    verbose: bool = True,
+) -> int:
+    """Restore a training checkpoint and return the next optimizer-step index.
+
+    Model loading tolerates only obsolete `class_head.stats_norm.*` keys from
+    the short-lived classifier implementation that normalized the three raw
+    mask statistics. If optimizer parameter structure changed because those
+    parameters disappeared, model weights and scheduler position are still
+    restored while optimizer moments start fresh.
+    """
+    checkpoint = torch.load(checkpoint_path, map_location=device)
+    _load_compatible_model_state(model, checkpoint, checkpoint_path)
+
+    optimizer_restored = False
+    if "optimizer" in checkpoint:
+        try:
+            optimizer.load_state_dict(checkpoint["optimizer"])
+            optimizer_restored = True
+        except ValueError as exc:
+            if verbose:
+                warnings.warn(
+                    f"Could not restore optimizer moments ({exc}); continuing with a fresh "
+                    "optimizer while preserving model weights and scheduler position.",
+                    stacklevel=2,
+                )
+
+    scheduler_restored = False
+    if "scheduler" in checkpoint:
+        try:
+            scheduler.load_state_dict(checkpoint["scheduler"])
+            scheduler_restored = True
+            # A fresh optimizer does not receive checkpoint LRs through
+            # scheduler.load_state_dict, so copy the restored scheduler's
+            # current values into its parameter groups explicitly.
+            if not optimizer_restored:
+                for group, lr in zip(optimizer.param_groups, scheduler.get_last_lr()):
+                    group["lr"] = lr
+        except (ValueError, KeyError) as exc:
+            if verbose:
+                warnings.warn(
+                    f"Could not restore scheduler state ({exc}); LR schedule restarts.",
+                    stacklevel=2,
+                )
+
+    checkpoint_step = int(checkpoint.get("step", -1))
+    next_step = checkpoint_step + 1
+    if next_step < 0:
+        raise ValueError(f"{checkpoint_path} has no valid non-negative training step")
+
+    if verbose:
+        print(
+            f"Resumed checkpoint {checkpoint_path}: next_iter={next_step}, "
+            f"optimizer_restored={optimizer_restored}, "
+            f"scheduler_restored={scheduler_restored}",
+            flush=True,
+        )
+    return next_step
 
 
 def parse_args() -> argparse.Namespace:
@@ -683,9 +1011,45 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--videomt-checkpoint-path", default=CONFIG.train.videomt_checkpoint_path,
         help="Optional path to a trimmed VidEoMT checkpoint to warm-start QueryHead. Leave empty "
              "to train QueryHead from random init.")
+    parser.add_argument("--resume-checkpoint", default=None,
+        help="Resume model/optimizer/scheduler/step from a checkpoint saved by train.py. "
+             "Supersedes --videomt-checkpoint-path.")
+    parser.add_argument("--finetune-checkpoint", default=None,
+        help="Load model weights from a train.py checkpoint, but start a fresh optimizer, "
+             "scheduler, and step counter using --finetune-iters/--finetune-lr. Mutually "
+             "exclusive with --resume-checkpoint and supersedes --videomt-checkpoint-path.")
     parser.add_argument("--output-dir", default="./query_tracker_out")
     parser.add_argument("--effective-batch-size", type=int, default=CONFIG.train.effective_batch_size)
     parser.add_argument("--max-iters", type=int, default=CONFIG.train.max_iters)
+    parser.add_argument("--finetune-iters", type=int, default=CONFIG.train.finetune_iters,
+        help="Number of optimizer steps in --finetune-checkpoint mode.")
+    parser.add_argument("--finetune-lr", type=float, default=CONFIG.optim.finetune_lr,
+        help="Peak LR for the fresh optimizer/schedule in --finetune-checkpoint mode.")
+    parser.add_argument("--freeze-mask-branch", action="store_true",
+        help="Freeze everything upstream of class_head (q/query_updater/blocks/mask_head/"
+             "upscale), leaving only class_head trainable -- for a class-head-only fine-tune "
+             "stage on top of an already-converged mask branch. Typically combined with "
+             "--finetune-checkpoint.")
+    parser.add_argument("--discard-class-head", action="store_true",
+        help="Drop class_head's warm-started weights from --finetune-checkpoint, so it uses a "
+             "fresh random init instead while every other submodule (mask_head/upscale/blocks/"
+             "q/query_updater) still warm-starts normally. For a Stage 2 fine-tune where Stage "
+             "1's class_head learned a decision boundary from a broader/mismatched source "
+             "distribution (e.g. a general 'is this a trackable object' notion vs. a narrower "
+             "target task), this lets class_head learn its decision boundary ONLY from Stage 2 "
+             "data, while the mask branch still benefits from further Stage 2 training. Requires "
+             "--finetune-checkpoint; mutually exclusive with --freeze-mask-branch (contradictory "
+             "-- see train()'s validation for why).")
+    parser.add_argument("--use-dense-head-for-masks", action="store_true",
+        help="Fuse VGGT-Omega's frozen DenseHead depth+confidence prediction into the mask "
+             "branch's full-resolution feature map (see query_head.py's module docstring, "
+             "DEPTH-FUSED MASK PREDICTION) via a new, learned 1x1 conv (query_head.depth_fusion). "
+             "Depth boundaries frequently coincide with real object boundaries, which this is "
+             "meant to help the mask branch exploit directly, targeting the kind of diffuse/"
+             "texture-following false-positive masks seen without it. Safe to combine with "
+             "--finetune-checkpoint pointed at a checkpoint saved WITHOUT this flag -- "
+             "depth_fusion simply starts at its fresh init (near-inert due to its zero-"
+             "initialized bias) while every other submodule warm-starts normally.")
     parser.add_argument("--num-frames", type=int, default=CONFIG.data.num_frames)
     parser.add_argument("--image-resolution", type=int, default=CONFIG.data.image_resolution)
     parser.add_argument("--patch-size", type=int, default=CONFIG.model.patch_size)
@@ -715,6 +1079,13 @@ def main() -> None:
         log_every=args.log_every,
         checkpoint_every=args.checkpoint_every,
         eval_every=args.eval_every,
+        resume_checkpoint=args.resume_checkpoint,
+        finetune_checkpoint=args.finetune_checkpoint,
+        finetune_iters=args.finetune_iters,
+        finetune_lr=args.finetune_lr,
+        freeze_mask_branch=args.freeze_mask_branch,
+        discard_class_head=args.discard_class_head,
+        use_dense_head_for_masks=args.use_dense_head_for_masks,
     )
 
 

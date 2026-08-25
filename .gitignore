@@ -23,3 +23,7 @@ slurm_out/
 train_out/
 train_out_archive/
 diag_out/
+output_viz/
+annotations/
+nymeria_vis/
+objects_viz/
