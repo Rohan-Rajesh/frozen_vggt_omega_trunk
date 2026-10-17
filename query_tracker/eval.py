@@ -1,16 +1,16 @@
 """
 AP/IoU evaluation for QueryTracker, using YTVOSeval (videomt_ytvisoeval.py --
-VidEoMT's own AP computation engine, no detectron2 dependency). Ports the
-COCO-result-dict construction from detectron2's ytvis_eval.py
-(instances_to_coco_json_video) without the DatasetEvaluator/distributed-comm
-wrapper around it, since training here is single-process gradient
-accumulation (see train.py), not a detectron2 trainer.
+VidEoMT's own AP computation engine, no detectron2 dependency), in BOX
+(iouType="bbox") mode -- see query_head.py's module docstring, "BOX
+REGRESSION, NOT MASK PREDICTION", for why this model predicts and is
+evaluated on boxes, not masks.
 
 Pipeline: QueryTracker predicts per video -> postprocess_query_predictions
-resolves query logits to scored per-instance detections -> detections are
-encoded as COCO-format result dicts (mirroring instances_to_coco_json_video)
--> YTVISGroundTruth/YTVISDetections wrap the raw YTVIS JSON and the result
-list with the interface YTVOSeval expects -> YTVOSeval computes AP.
+resolves query logits to scored per-instance box detections -> detections
+are encoded as COCO-format result dicts (bboxes, not segmentations) ->
+YTVISGroundTruth/YTVISDetections (ytvis_gt_dt.py) wrap the raw YTVIS-style
+JSON and the result list with the interface YTVOSeval expects -> YTVOSeval
+(iouType="bbox") computes box AP.
 
 CATEGORY_ID MUST MATCH THE DATASET (see postprocess.py's docstring)
 -----------------------------------------------------------------------
@@ -29,45 +29,36 @@ scored AP=0.000; the identical detection with category_id=1 scored AP=1.000.
 run_evaluation/evaluate; override it if a dataset's annotations.json
 actually uses a different category_id.
 
-MASK NMS (see postprocess.py's module docstring, "MASK NMS")
+BOX NMS (see postprocess.py's module docstring, "BOX NMS")
 -----------------------------------------------------------------------
-mask_confidence_scores has no notion of object identity, so many queries
-can independently land overlapping fragments of the same GT object and all
-clear keep_threshold -- confirmed via debug_eval.py on a real 55k-iteration
-checkpoint (183-196/200 queries kept per video, several near-duplicate
-fragment detections on the same object). run_inference now applies greedy
-mask_nms (CONFIG.eval.nms_iou_threshold, default 0.5) after keep_threshold
-filtering to suppress these before they reach YTVOSeval; pass
-nms_iou_threshold=None to disable and see the raw keep_threshold-filtered
-set (e.g. for debugging).
+Even with a classifier, nothing guarantees distinct queries won't
+independently claim the same real object (or overlapping copies of the same
+hallucination) -- run_inference applies greedy box_nms
+(CONFIG.eval.nms_iou_threshold, default 0.5) after keep_threshold filtering
+to suppress these before they reach YTVOSeval; pass nms_iou_threshold=None
+to disable and see the raw keep_threshold-filtered set (e.g. for
+debugging).
 
 MIN-AREA FILTER (see postprocess.py's module docstring, "MIN-AREA FILTER")
 -----------------------------------------------------------------------
-NMS alone did not fix the dominant failure mode: a video with 0 GT tracks
-still kept 100+ detections post-NMS (score up to 0.97, all IoU=0.0000) --
-unconditional background hallucination, which NMS cannot suppress since
-there's nothing for those detections to overlap. A keep_threshold sweep on
-the same run showed real and hallucinated detections are score-interleaved
-at the top of the range in every video, so no threshold change fixes this
-either. The worst hallucinations were almost all tiny, though, so
-run_inference also applies min_area_pixels (CONFIG.eval.min_area_pixels,
-default 200) before mask_nms, discarding kept detections below that total
-foreground-pixel floor.
+run_inference also applies min_box_area (CONFIG.eval.min_box_area, in
+normalized [0,1] coordinate units) before box_nms, discarding kept
+detections whose average box area falls below that floor -- a cheap safety
+net against degenerate/near-zero-area detections independent of what scores
+them.
 """
 
 import datetime
 import json
 import time
 
-import numpy as np
 import torch
-import torch.nn.functional as F
-from pycocotools import mask as mask_util
 
 from query_tracker.config import CONFIG
 from query_tracker.postprocess import postprocess_query_predictions
 from query_tracker.query_tracker import QueryTracker, build_dataloader_from_root, load_query_tracker_checkpoint
 from query_tracker.videomt_ytvisoeval import YTVOSeval
+from query_tracker.ytvis_dataloader import ABSENT_BOX_SENTINEL
 from query_tracker.ytvis_gt_dt import YTVISDetections, YTVISGroundTruth
 
 
@@ -76,99 +67,96 @@ def predictions_to_coco_results(
     postprocessed: dict,
     frame_indices: list[int] | None = None,
     video_length: int | None = None,
-    output_size: tuple[int, int] | None = None,
+    image_size_hw: tuple[int, int] | None = None,
 ) -> list[dict]:
     """postprocessed: output of postprocess_query_predictions (one video).
-    Mirrors instances_to_coco_json_video's per-instance result-dict format
-    (video_id/score/category_id/segmentations), building COCO RLEs from the
-    (num_kept, T, H, W) bool mask tensor.
+    Builds COCO-style result dicts (video_id/score/category_id/bboxes) from
+    the (num_kept, T, 4) box tensor -- bboxes are in COCO [x, y, w, h]
+    convention, converted here from postprocess_query_predictions' [0,1]-
+    normalized (x1, y1, x2, y2), and scaled to the annotation video's real
+    pixel dimensions (image_size_hw) so predicted and GT boxes are
+    comparable in the same coordinate space.
 
-    Warns (does not raise) if a KEPT detection turns out to have ZERO
-    foreground pixels in EVERY frame -- this should be structurally
-    impossible (mask_confidence_scores, which gates keep_threshold in
-    postprocess.py, requires fg_pixel_count > 0 to score above 0.0, and
-    keep_threshold > 0.0 in every sane config), so seeing this warning fire
-    means either keep_threshold <= 0.0 or mask_confidence_scores/
-    postprocess_query_predictions' keep logic has a real bug -- not just
-    YTVOSeval's own confusingly-named "Mask sizes...may not match!" message
-    (videomt_ytvisoeval.py's computeIoU), which fires on ANY detection/GT
-    pair with zero total mask overlap -- including the (very common, and
-    completely normal) case of a correctly-empty detection/GT pair being
-    compared against every OTHER unrelated GT track in a multi-object video.
-    That warning alone does not indicate a bug; THIS one would."""
+    Warns (does not raise) if a KEPT detection turns out to have ZERO area
+    in EVERY frame -- this should be structurally impossible (a query only
+    clears keep_threshold via classifier_scores, which has no direct area
+    requirement, but a genuinely degenerate all-zero box every frame would
+    indicate a real bug upstream), so seeing this warning fire is worth
+    investigating rather than assuming it's benign the way the mask-era
+    design's analogous "Mask sizes...may not match!" message could be."""
     scores = postprocessed["scores"].tolist()
     labels = postprocessed["labels"].tolist()
-    masks_tensor = postprocessed["masks"]  # (num_kept, T, H, W) bool
+    boxes_tensor = postprocessed["boxes"]  # (num_kept, T, 4) float, [0,1]-normalized x1y1x2y2
 
-    # QueryHead predicts below the input-image resolution. YTVOSeval compares
-    # prediction and GT RLEs directly, so prediction RLEs must use the same
-    # spatial size as the annotation video.
-    if output_size is not None and tuple(masks_tensor.shape[-2:]) != tuple(output_size):
-        masks_tensor = F.interpolate(
-            masks_tensor.float(), size=output_size, mode="nearest"
-        ).bool()
-    masks = masks_tensor.cpu().numpy()
+    if image_size_hw is not None:
+        img_h, img_w = image_size_hw
+    else:
+        img_h = img_w = 1.0  # stay in normalized coordinates if no real size is known
+
+    boxes = boxes_tensor.cpu().numpy()
 
     if frame_indices is not None:
         if video_length is None:
             raise ValueError("video_length is required when frame_indices is provided")
-        if len(frame_indices) != masks.shape[1]:
+        if len(frame_indices) != boxes.shape[1]:
             raise ValueError(
-                f"Got {len(frame_indices)} frame indices for {masks.shape[1]} predicted frames"
+                f"Got {len(frame_indices)} frame indices for {boxes.shape[1]} predicted frames"
             )
 
     results = []
-    for score, label, instance_masks in zip(scores, labels, masks):
-        if not instance_masks.any():
+    for score, label, instance_boxes in zip(scores, labels, boxes):
+        x1, y1, x2, y2 = instance_boxes[:, 0], instance_boxes[:, 1], instance_boxes[:, 2], instance_boxes[:, 3]
+        widths = (x2 - x1) * img_w
+        heights = (y2 - y1) * img_h
+        if not (widths > 0).any() and not (heights > 0).any():
             print(
                 f"  WARNING [video {video_id}]: a KEPT detection (score={score:.4f}) has ZERO "
-                f"foreground pixels in EVERY frame -- this should be impossible given "
-                f"postprocess.py's keep logic; see predictions_to_coco_results' docstring.",
+                f"area in EVERY frame -- see predictions_to_coco_results' docstring.",
                 flush=True,
             )
+        pixel_boxes = [
+            [float(x1[t] * img_w), float(y1[t] * img_h), float(widths[t]), float(heights[t])]
+            for t in range(instance_boxes.shape[0])
+        ]
+
         if frame_indices is None:
-            indexed_masks = enumerate(instance_masks)
-            result_length = len(instance_masks)
+            indexed_boxes = list(enumerate(pixel_boxes))
+            result_length = len(pixel_boxes)
         else:
-            # Short clips may repeat a source frame. Merge duplicate predictions
-            # with OR so each real video frame has exactly one segmentation.
-            merged_masks: dict[int, np.ndarray] = {}
-            for frame_idx, frame_mask in zip(frame_indices, instance_masks):
+            # Short clips may repeat a source frame. Later duplicates simply
+            # overwrite earlier ones (unlike the mask-era OR-merge -- there's
+            # no natural "union" of two boxes that stays a valid box the way
+            # mask union does, so this just keeps the LAST prediction for a
+            # repeated frame index).
+            merged_boxes: dict[int, list[float]] = {}
+            for frame_idx, box in zip(frame_indices, pixel_boxes):
                 if not 0 <= frame_idx < video_length:
                     raise ValueError(
                         f"Frame index {frame_idx} is outside video {video_id}'s length {video_length}"
                     )
-                if frame_idx in merged_masks:
-                    merged_masks[frame_idx] = np.logical_or(merged_masks[frame_idx], frame_mask)
-                else:
-                    merged_masks[frame_idx] = frame_mask
-            indexed_masks = merged_masks.items()
+                merged_boxes[frame_idx] = box
+            indexed_boxes = list(merged_boxes.items())
             result_length = video_length
 
-        # Use None for unsampled and predicted-empty frames. Encoding an empty
-        # mask as a truthy RLE dict confuses this vendored evaluator's `if d`
-        # presence checks and can trigger its misleading size warning.
-        segms = [None] * result_length
-        for frame_idx, frame_mask in indexed_masks:
-            if not frame_mask.any():
+        # None for unsampled/predicted-zero-area frames (same "falsy means
+        # absent" convention videomt_ytvisoeval.py's iou_seq expects for
+        # segmentations, ported here for bboxes).
+        bboxes_out = [None] * result_length
+        for frame_idx, box in indexed_boxes:
+            if box[2] <= 0 or box[3] <= 0:
                 continue
-            rle = mask_util.encode(
-                np.asfortranarray(frame_mask[:, :, None].astype(np.uint8))
-            )[0]
-            rle["counts"] = rle["counts"].decode("utf-8")
-            segms[frame_idx] = rle
+            bboxes_out[frame_idx] = box
         results.append({
             "video_id": video_id,
             "score": float(score),
             "category_id": int(label),
-            "segmentations": segms,
+            "bboxes": bboxes_out,
         })
     return results
 
 
 def _sampled_ground_truth_annotation(
     sample: dict,
-    mask_size: tuple[int, int],
     category_id: int,
     first_annotation_id: int,
 ) -> tuple[dict, list[dict]]:
@@ -178,43 +166,43 @@ def _sampled_ground_truth_annotation(
     This makes clip-level validation compare T predicted frames against the
     same T sampled/cropped GT frames, instead of scoring a five-frame
     prediction as though it covered the entire source video.
-    """
-    masks = sample["masks"]  # (N, T, H_input, W_input), already frame-aligned
-    num_instances, num_frames = masks.shape[:2]
-    mask_h, mask_w = mask_size
-    if num_instances:
-        masks = F.interpolate(
-            masks.reshape(num_instances * num_frames, 1, *masks.shape[-2:]).float(),
-            size=mask_size,
-            mode="nearest",
-        ).reshape(num_instances, num_frames, mask_h, mask_w).bool().numpy()
-    else:
-        masks = np.zeros((0, num_frames, mask_h, mask_w), dtype=bool)
+
+    Uses sample["boxes"] directly -- no resizing needed (unlike the mask-era
+    version, which had to resize masks to mask_logits' grid resolution):
+    boxes are already normalized to [0,1] by ytvis_dataloader.py, so they're
+    resolution-independent and directly comparable against
+    predictions_to_coco_results' output once both are scaled to the same
+    real pixel dimensions by the caller (image_size_hw)."""
+    boxes = sample["boxes"]  # (N, T, 4) float, [0,1]-normalized (cx, cy, w, h), ABSENT_BOX_SENTINEL where absent
+    num_instances, num_frames = boxes.shape[:2]
+    img_h, img_w = sample["height"], sample["width"]
+
+    sentinel = torch.as_tensor(ABSENT_BOX_SENTINEL, dtype=boxes.dtype)
+    present = (boxes != sentinel).any(dim=-1)  # (N, T)
 
     annotations = []
-    for instance_idx, instance_masks in enumerate(masks):
-        segmentations = []
-        for frame_mask in instance_masks:
-            if not frame_mask.any():
-                segmentations.append(None)
+    for instance_idx in range(num_instances):
+        bboxes_out = []
+        for t in range(num_frames):
+            if not present[instance_idx, t]:
+                bboxes_out.append(None)
                 continue
-            rle = mask_util.encode(
-                np.asfortranarray(frame_mask[:, :, None].astype(np.uint8))
-            )[0]
-            rle["counts"] = rle["counts"].decode("utf-8")
-            segmentations.append(rle)
+            cx, cy, w, h = boxes[instance_idx, t].tolist()
+            x = (cx - w / 2) * img_w
+            y = (cy - h / 2) * img_h
+            bboxes_out.append([x, y, w * img_w, h * img_h])
         annotations.append({
             "id": first_annotation_id + instance_idx,
             "video_id": sample["video_id"],
             "category_id": category_id,
-            "segmentations": segmentations,
+            "bboxes": bboxes_out,
             "iscrowd": 0,
         })
 
     video = {
         "id": sample["video_id"],
-        "height": mask_h,
-        "width": mask_w,
+        "height": img_h,
+        "width": img_w,
         "length": num_frames,
     }
     return video, annotations
@@ -228,11 +216,10 @@ def run_inference(
     image_resolution: int = CONFIG.data.image_resolution,
     patch_size: int = CONFIG.model.patch_size,
     device: torch.device = CONFIG.eval.device,
-    mask_threshold: float = CONFIG.eval.mask_threshold,
     keep_threshold: float = CONFIG.eval.keep_threshold,
     category_id: int = CONFIG.eval.category_id,
     nms_iou_threshold: float | None = CONFIG.eval.nms_iou_threshold,
-    min_area_pixels: int = CONFIG.eval.min_area_pixels,
+    min_box_area: float = CONFIG.eval.min_box_area,
     num_workers: int = CONFIG.data.num_workers,
     log_every: int = CONFIG.eval.log_every,
     return_sampled_ground_truth: bool = False,
@@ -245,28 +232,20 @@ def run_inference(
     dataloading / inference / postprocess time per video, total, and an ETA
     for the remaining videos -- mirroring detectron2's inference_on_dataset
     progress format (the "Inference done N/M ... s/iter ... ETA=..." lines),
-    though "postprocess" (query logits -> scored detections -> COCO RLEs)
-    stands in for detectron2's separate DatasetEvaluator.process() step,
-    since this pipeline has no such separate evaluator-side accumulation
-    phase -- see module docstring.
+    though "postprocess" (query logits -> scored detections -> COCO result
+    dicts) stands in for detectron2's separate DatasetEvaluator.process()
+    step, since this pipeline has no such separate evaluator-side
+    accumulation phase -- see module docstring.
     """
     model.eval()
 
     with open(f"{root_path}/annotations.json") as f:
         annotation_data = json.load(f)
     videos_by_id = {video["id"]: video for video in annotation_data["videos"]}
-    # Prefer the native RLE canvas when available. Some datasets have stale
-    # video-level height/width metadata, while compressed RLEs carry the
-    # dimensions YTVOSeval will actually decode.
     eval_size_by_video = {
         video_id: (video["height"], video["width"])
         for video_id, video in videos_by_id.items()
     }
-    for ann in annotation_data["annotations"]:
-        for seg in ann["segmentations"]:
-            if isinstance(seg, dict) and "size" in seg:
-                eval_size_by_video[ann["video_id"]] = tuple(seg["size"])
-                break
 
     dataloader = build_dataloader_from_root(
         root_path,
@@ -307,9 +286,9 @@ def run_inference(
             # operates on one video, batch dim is always 1 here (see
             # QueryTracker's forward docstring on why B=1 in practice).
             postprocessed = postprocess_query_predictions(
-                outputs["mask_logits"][0], outputs["class_logits"][0], mask_threshold=mask_threshold,
+                outputs["box_logits"][0], outputs["class_logits"][0],
                 keep_threshold=keep_threshold, category_id=category_id, nms_iou_threshold=nms_iou_threshold,
-                min_area_pixels=min_area_pixels,
+                min_box_area=min_box_area,
             )
             if postprocessed["scores"].numel() == 0:
                 num_zero_detection_videos += 1
@@ -322,14 +301,20 @@ def run_inference(
             if return_sampled_ground_truth:
                 # Evaluate the exact deterministic T-frame clip produced by
                 # the eval dataloader. Predictions and GT share frame order,
-                # length, crop, and spatial resolution.
+                # length, crop, and spatial resolution -- both are scaled
+                # to the SAMPLED clip's own (sample["height"], sample["width"])
+                # pixel dimensions (NOT the source video's real dimensions),
+                # matching _sampled_ground_truth_annotation's convention, so
+                # predicted and GT boxes are comparable in the same
+                # coordinate space.
                 all_results.extend(
-                    predictions_to_coco_results(sample["video_id"], postprocessed)
+                    predictions_to_coco_results(
+                        sample["video_id"], postprocessed,
+                        image_size_hw=(sample["height"], sample["width"]),
+                    )
                 )
-                mask_size = tuple(outputs["mask_logits"].shape[-2:])
                 sampled_video, sampled_annotations = _sampled_ground_truth_annotation(
                     sample,
-                    mask_size=mask_size,
                     category_id=category_id,
                     first_annotation_id=next_sampled_annotation_id,
                 )
@@ -338,7 +323,9 @@ def run_inference(
                 next_sampled_annotation_id += len(sampled_annotations)
             else:
                 # Standalone inference retains source-video coordinates by
-                # placing predictions at their sampled source frame indices.
+                # placing predictions at their sampled source frame indices,
+                # scaled to the SOURCE video's real pixel dimensions (not the
+                # sampled/cropped clip's).
                 video_meta = videos_by_id[sample["video_id"]]
                 video_length = video_meta.get("length", len(video_meta["file_names"]))
                 all_results.extend(
@@ -347,7 +334,7 @@ def run_inference(
                         postprocessed,
                         frame_indices=sample["frame_idx"],
                         video_length=video_length,
-                        output_size=eval_size_by_video[sample["video_id"]],
+                        image_size_hw=eval_size_by_video[sample["video_id"]],
                     )
                 )
             t2 = time.perf_counter()
@@ -374,9 +361,9 @@ def run_inference(
     if num_zero_detection_videos:
         print(
             f"WARNING: {num_zero_detection_videos}/{total_videos} videos produced 0 detections "
-            f"(see per-video 'max mask confidence' lines above). If this is most/all videos, AP "
+            f"(see per-video 'max classifier score' lines above). If this is most/all videos, AP "
             f"will come back as nan -- check whether this is expected (e.g. still early in "
-            f"training, mask predictions aren't confident enough yet) vs. a real regression.",
+            f"training, the classifier isn't confident enough yet) vs. a real regression.",
             flush=True,
         )
 
@@ -392,11 +379,10 @@ def run_evaluation(
     image_resolution: int = CONFIG.data.image_resolution,
     patch_size: int = CONFIG.model.patch_size,
     device: torch.device | str = CONFIG.eval.device,
-    mask_threshold: float = CONFIG.eval.mask_threshold,
     keep_threshold: float = CONFIG.eval.keep_threshold,
     category_id: int = CONFIG.eval.category_id,
     nms_iou_threshold: float | None = CONFIG.eval.nms_iou_threshold,
-    min_area_pixels: int = CONFIG.eval.min_area_pixels,
+    min_box_area: float = CONFIG.eval.min_box_area,
     num_workers: int = CONFIG.data.num_workers,
     log_every: int = CONFIG.eval.log_every,
 ) -> dict[str, float]:
@@ -411,11 +397,7 @@ def run_evaluation(
     `root_path`'s annotations.json (see postprocess_query_predictions'
     docstring) -- a mismatch here silently produces AP=0.0000 regardless of
     prediction quality, since YTVOSeval matches detections to ground truth
-    per category. This was a real, previously-undiagnosed bug: postprocess.py
-    hardcoded labels=0 while every dataset used here has category_id=1,
-    which explained AP staying at exactly 0.0000 throughout an extensive
-    class-collapse investigation (see memory) -- independent of every
-    training-time fix attempted, since none of them could have mattered.
+    per category.
 
     Returns:
         dict of {metric_name: value} from YTVOSeval.stats (AP, AP50, AP75,
@@ -425,7 +407,7 @@ def run_evaluation(
     device_t = torch.device(device)
     results, gt_data = run_inference(
         model, root_path, num_frames, image_resolution, patch_size, device_t,
-        mask_threshold, keep_threshold, category_id, nms_iou_threshold, min_area_pixels, num_workers, log_every,
+        keep_threshold, category_id, nms_iou_threshold, min_box_area, num_workers, log_every,
         return_sampled_ground_truth=True,
     )
 
@@ -435,7 +417,7 @@ def run_evaluation(
         return {name: float("nan") for name in _STAT_NAMES}
 
     dt = YTVISDetections(results, gt)
-    coco_eval = YTVOSeval(gt, dt)
+    coco_eval = YTVOSeval(gt, dt, iouType="bbox")
     coco_eval.evaluate()
     coco_eval.accumulate()
     coco_eval.summarize()
@@ -450,11 +432,10 @@ def evaluate(
     num_frames: int = CONFIG.data.num_frames,
     image_resolution: int = CONFIG.data.image_resolution,
     patch_size: int = CONFIG.model.patch_size,
-    mask_threshold: float = CONFIG.eval.mask_threshold,
     keep_threshold: float = CONFIG.eval.keep_threshold,
     category_id: int = CONFIG.eval.category_id,
     nms_iou_threshold: float | None = CONFIG.eval.nms_iou_threshold,
-    min_area_pixels: int = CONFIG.eval.min_area_pixels,
+    min_box_area: float = CONFIG.eval.min_box_area,
     device: str = CONFIG.eval.device,
     num_workers: int = CONFIG.data.num_workers,
     log_every: int = CONFIG.eval.log_every,
@@ -480,7 +461,7 @@ def evaluate(
 
     return run_evaluation(
         model, root_path, num_frames, image_resolution, patch_size, device_t,
-        mask_threshold, keep_threshold, category_id, nms_iou_threshold, min_area_pixels, num_workers, log_every,
+        keep_threshold, category_id, nms_iou_threshold, min_box_area, num_workers, log_every,
     )
 
 

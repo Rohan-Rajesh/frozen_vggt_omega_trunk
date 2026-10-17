@@ -4,7 +4,7 @@
     "embed_dim": 1024,
     "query_dim": 1024,
     "query_num_heads": 16,
-    "num_queries": 20,
+    "num_queries": 8,
     "l2_depth": 4,
     "classifier_hidden_dim": 256
   },
@@ -15,33 +15,15 @@
     "num_workers": 4
   },
   "matcher": {
-    "cost_mask": 20.0,
-    "cost_dice": 1.0,
-    "num_points": 12544
+    "cost_bbox": 5.0,
+    "cost_giou": 2.0
   },
   "criterion": {
-    "loss_mask_weight": 20.0,
-    "loss_dice_weight": 5.0,
-    "loss_empty_mask_weight": 5.0,
-    "loss_empty_mask_peak_weight": 5.0,
-    "empty_mask_peak_k": 50,
-    "empty_mask_peak_k_fraction": 0.1,
+    "loss_bbox_weight": 5.0,
+    "loss_giou_weight": 2.0,
     "loss_class_weight": 20.0,
     "class_eos_coef": 1.0,
-    "aux_loss_weight": 1.0,
-    "losses": ["masks", "labels", "temporal"],
-    "num_points": 12544,
-    "oversample_ratio": 3.0,
-    "importance_sample_ratio": 0.75,
-    "loss_temporal_consistency_weight": 20.0,
-    "temporal_depth_thresh": 0.05,
-    "temporal_min_covis_pixels": 50
-  },
-  "mask_annealing": {
-    "enabled": true,
-    "poly_power": 0.9,
-    "start_iters": [0, 1500, 3000, 4500],
-    "end_iters": [6000, 7500, 9000, 10500]
+    "losses": ["boxes", "labels"]
   },
   "optim": {
     "base_lr": 1e-4,
@@ -54,24 +36,23 @@
     "grad_clip_max_norm": 0.1
   },
   "train": {
-    "train_root_path": "/gscratch/krishna/rohanr12/videomt_data/aea_sym/train",
-    "test_root_path": "/gscratch/krishna/rohanr12/videomt_data/aea_sym/valid",
+    "train_root_path": "/gscratch/scrubbed/rohanr12/nymeria_blender/train",
+    "test_root_path": "/gscratch/scrubbed/rohanr12/nymeria_blender/valid",
     "vggt_checkpoint_path": "/gscratch/krishna/rohanr12/frozen_vggt_omega_trunk/weights/vggt_omega_1b_512.pt",
     "videomt_checkpoint_path": "/gscratch/krishna/rohanr12/frozen_vggt_omega_trunk/weights/videomt_transfer_weights.pth",
     "effective_batch_size": 8,
     "max_iters": 60000,
-    "finetune_iters": 25000,
+    "finetune_iters": 15000,
     "log_every": 20,
-    "checkpoint_every": 5000,
-    "eval_every": 5000,
+    "checkpoint_every": 10000,
+    "eval_every": 1000,
     "device": "cuda"
   },
   "eval": {
-    "mask_threshold": 0.5,
     "keep_threshold": 0.5,
     "category_id": 1,
     "nms_iou_threshold": 0.5,
-    "min_area_pixels": 200,
+    "min_box_area": 0.0004,
     "log_every": 5,
     "device": "cuda"
   }

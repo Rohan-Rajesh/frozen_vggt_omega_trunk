@@ -36,6 +36,19 @@ video, frames in order at --fps), using the exact same MP4-writing logic as
 visualize.py's _write_video (FFmpeg H.264/yuv420p when available, falling
 back to OpenCV mp4v) -- see that function's docstring for why H.264 is
 preferred over OpenCV's default encoder.
+
+BOX-NATIVE ANNOTATIONS (post utils/convert_masks_to_boxes.py)
+-----------------------------------------------------------------------
+Also accepts a box-native annotations.json (the output of
+utils/convert_masks_to_boxes.py: each annotation has a "bboxes" field --
+per-frame [x, y, w, h] pixel coords or None -- instead of "segmentations"),
+auto-detected per-annotation (checks for "bboxes" vs "segmentations", so a
+file mixing both schemas across annotations, while not expected, would
+still render each annotation correctly). This is the fast way to confirm a
+convert_masks_to_boxes.py conversion actually worked: run this script on
+the ORIGINAL mask annotations.json, then again on the converted
+annotations_boxes.json, and confirm the drawn regions land in the same
+places (filled blob vs. its bounding rectangle).
 """
 
 import argparse
@@ -56,35 +69,47 @@ _COLORS = [
 
 
 def _overlay_gt_tracks(
-    frame_path: str, track_masks: list[np.ndarray], track_ids: list[int],
+    frame_path: str,
+    track_masks: list[np.ndarray | None],
+    track_boxes: list[list[float] | None],
+    track_ids: list[int],
 ) -> Image.Image:
     """frame_path: path to the original frame JPEG (opened at its native
-    resolution, untouched). track_masks: list of (H, W) bool arrays, same
-    (H, W) as the opened frame. Returns an RGB PIL Image with each track
-    alpha-blended in a distinct color and its annotation id labeled near
-    the mask's top-left foreground pixel."""
+    resolution, untouched). track_masks[i]/track_boxes[i]: exactly one of
+    the two is non-None per track (mask -> filled alpha-blended region,
+    box -> [x,y,w,h] pixel rect -> outlined rectangle, since there's no
+    per-pixel region to fill for a box). Returns an RGB PIL Image with each
+    track drawn in a distinct color and its annotation id labeled near the
+    drawn region's top-left corner."""
     with Image.open(frame_path) as img:
         base = img.convert("RGB").convert("RGBA")
     overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
 
     try:
         font = ImageFont.load_default()
     except Exception:
         font = None
 
-    for i, (mask, track_id) in enumerate(zip(track_masks, track_ids)):
-        if not mask.any():
-            continue
+    for i, (mask, box, track_id) in enumerate(zip(track_masks, track_boxes, track_ids)):
         color = _COLORS[i % len(_COLORS)]
-        ys, xs = np.nonzero(mask)
-        mask_img = Image.fromarray((mask.astype(np.uint8) * 140), mode="L")
-        color_layer = Image.new("RGBA", base.size, color + (0,))
-        color_layer.putalpha(mask_img)
-        overlay = Image.alpha_composite(overlay, color_layer)
 
-        draw = ImageDraw.Draw(overlay)
+        if box is not None:
+            x, y, w, h = box
+            label_pos = (int(x), max(int(y) - 12, 0))
+            draw.rectangle([x, y, x + w, y + h], outline=color + (255,), width=3)
+        elif mask is not None and mask.any():
+            ys, xs = np.nonzero(mask)
+            mask_img = Image.fromarray((mask.astype(np.uint8) * 140), mode="L")
+            color_layer = Image.new("RGBA", base.size, color + (0,))
+            color_layer.putalpha(mask_img)
+            overlay = Image.alpha_composite(overlay, color_layer)
+            draw = ImageDraw.Draw(overlay)
+            label_pos = (int(xs.min()), max(int(ys.min()) - 12, 0))
+        else:
+            continue  # absent in this frame
+
         label = f"id={track_id}"
-        label_pos = (int(xs.min()), max(int(ys.min()) - 12, 0))
         draw.rectangle(
             [label_pos, (label_pos[0] + 7 * len(label), label_pos[1] + 11)], fill=color + (200,)
         )
@@ -125,6 +150,15 @@ def main() -> None:
         "--as-video", action="store_true",
         help="Write one MP4 per checked video (<output-dir>/video_<id>.mp4) instead of one PNG "
              "per frame -- same MP4-writing logic as visualize.py's _write_video.",
+    )
+    parser.add_argument(
+        "--force-masks", action="store_true",
+        help="Always draw filled masks (decoded from \"segmentations\") even if an annotation "
+             "also has a \"bboxes\" field -- by default, an annotation with BOTH keys present "
+             "(e.g. a file where some upstream step computed boxes alongside masks rather than "
+             "replacing them, unlike convert_masks_to_boxes.py's output which deletes "
+             "\"segmentations\") draws the box, not the mask. Use this to force the mask view "
+             "regardless.",
     )
     parser.add_argument(
         "--fps", type=float, default=2.0,
@@ -194,11 +228,17 @@ def main() -> None:
             if not os.path.isfile(frame_path):
                 print(f"  WARNING: frame {t} not found at {frame_path}, skipping")
                 continue
+            use_box = [("bboxes" in ann) and not args.force_masks for ann in annotations]
             track_masks = [
-                _decode_segmentation(ann["segmentations"][t], raw_h, raw_w).astype(bool)
-                for ann in annotations
+                None if use_box[i]
+                else _decode_segmentation(ann["segmentations"][t], raw_h, raw_w).astype(bool)
+                for i, ann in enumerate(annotations)
             ]
-            overlay = _overlay_gt_tracks(frame_path, track_masks, track_ids)
+            track_boxes = [
+                ann["bboxes"][t] if use_box[i] else None
+                for i, ann in enumerate(annotations)
+            ]
+            overlay = _overlay_gt_tracks(frame_path, track_masks, track_boxes, track_ids)
             if args.as_video:
                 video_frames.append(overlay)
             else:

@@ -6,23 +6,33 @@ that query index instead of re-matching (see the VidEoMT integration notes
 in memory, design doc §7, and VideoHungarianMatcher_Consistent in the
 original VidEoMT matcher.py).
 
-Ported with two adaptations for this codebase:
+Ported with adaptations for this codebase:
 
 1. No `ids` tensor. VidEoMT keys "does this GT track appear in frame f" off
    a per-frame instance-id tensor (-1 sentinel for absent). Our dataloader
    (ytvis_dataloader.py) has no such tensor -- instance presence is instead
-   read directly off the mask stack (`masks[gt_idx, f].any()`), which is
-   equivalent for our data (an absent instance's mask is all-zero, see
-   YTVISDataset.__getitem__).
+   read off the box stack directly: `boxes[gt_idx, f]` equal to the
+   ABSENT_BOX_SENTINEL ((-1,-1,-1,-1), see ytvis_dataloader.py) means the
+   instance isn't present in frame f. A box has no natural "all-zero =
+   absent" convention the way a mask does ((0,0,0,0) is a degenerate but
+   valid box), hence the explicit sentinel.
 
-2. Mask resolution. QueryHead's mask_logits are at the aggregator's
-   patch-grid resolution x4 (two 2x ScaleBlock upscale stages), not full
-   image resolution. This matcher assumes `targets[b]["masks"]` is ALREADY
-   at mask_logits' (H, W) -- downsampling from the dataloader's full-res
-   masks is the caller's responsibility (VideoSetCriterion.forward does this
-   once, then passes the same downsampled targets to both the matcher and
-   the loss functions, so there's a single source of truth for the resize
-   rather than two call sites that could drift out of sync).
+2. Box representation. QueryHead's box_logits are per-query, unbounded
+   (cx, cy, w, h, objectness_logit) -- see query_head.py. This matcher
+   consumes just the first 4 (cx, cy, w, h) for cost computation;
+   objectness_logit plays no role in matching (see point 3 below, same
+   reasoning as the mask-era design's mask-only cost).
+
+3. No classification cost, even though QueryHead has a class_head again
+   (see query_head.py's module docstring) -- matching cost is still
+   cost_bbox + cost_giou only: matching decides WHICH query represents
+   WHICH GT track (a box-alignment question), while the classifier's job is
+   the separate keep/discard decision at inference and its own supervised
+   loss during training (criterion.py's loss_labels) -- there's no reason
+   for the classifier's (still-training, not-yet-reliable-early-on) output
+   to influence which query gets assigned a track in the first place.
+   `targets[b]["labels"]` is accepted for backward API compatibility
+   (VideoSetCriterion/callers still pass it) but is UNUSED here.
 
 Output convention deliberately differs from VidEoMT's: VidEoMT's matcher
 returns one (pred_idx, gt_idx) pair per flattened (B*T) frame, with the same
@@ -39,17 +49,6 @@ range(batch_size)` loop below runs once in practice. It's written
 batch-general rather than hardcoded to B=1 so it keeps working unchanged if
 QueryTracker is later changed to batch multiple videos per forward call --
 but that's not exercised today.
-
-No classification cost, even though QueryHead has a class_head again (see
-query_head.py's module docstring, "CLASS_HEAD, TAKE TWO"). Matching cost is
-still cost_mask + cost_dice only: matching decides WHICH query represents
-WHICH GT track (a mask-alignment question), while the classifier's job is
-the separate keep/discard decision at inference and its own supervised loss
-during training (criterion.py's loss_labels) -- there's no reason for the
-classifier's (still-training, not-yet-reliable-early-on) output to
-influence which query gets assigned a track in the first place. `targets[b][
-"labels"]` is accepted for backward API compatibility (VideoSetCriterion/
-callers still pass it) but is UNUSED here.
 """
 
 import torch
@@ -57,7 +56,8 @@ import torch.nn as nn
 from scipy.optimize import linear_sum_assignment
 
 from query_tracker.config import CONFIG
-from query_tracker.matcher import FrameHungarianMatcher, batch_dice_loss, batch_sigmoid_ce_loss, point_sample
+from query_tracker.matcher import FrameHungarianMatcher, batch_box_cost
+from query_tracker.ytvis_dataloader import ABSENT_BOX_SENTINEL
 
 
 class ConsistentHungarianMatcher(nn.Module):
@@ -66,26 +66,25 @@ class ConsistentHungarianMatcher(nn.Module):
 
     def __init__(
         self,
-        cost_mask: float = CONFIG.matcher.cost_mask,
-        cost_dice: float = CONFIG.matcher.cost_dice,
-        num_points: int = CONFIG.matcher.num_points,
+        cost_bbox: float = CONFIG.matcher.cost_bbox,
+        cost_giou: float = CONFIG.matcher.cost_giou,
     ):
         super().__init__()
-        self.frame_matcher = FrameHungarianMatcher(
-            cost_mask=cost_mask, cost_dice=cost_dice, num_points=num_points
-        )
+        self.frame_matcher = FrameHungarianMatcher(cost_bbox=cost_bbox, cost_giou=cost_giou)
 
     @staticmethod
-    def _first_appearance_frames(masks: torch.Tensor) -> dict[int, list[int]]:
-        """masks: (num_gts, T, H, W). Returns {frame_idx: [gt_idx, ...]} for
-        each gt's first frame with a non-empty mask, grouped by frame,
-        in the order gts are first seen."""
-        num_gts, num_frames = masks.shape[:2]
+    def _first_appearance_frames(boxes: torch.Tensor) -> dict[int, list[int]]:
+        """boxes: (num_gts, T, 4). Returns {frame_idx: [gt_idx, ...]} for
+        each gt's first frame where it's present (not the
+        ABSENT_BOX_SENTINEL), grouped by frame, in the order gts are first
+        seen."""
+        num_gts, num_frames = boxes.shape[:2]
         frame_to_gts: dict[int, list[int]] = {}
         if num_gts == 0:
             return frame_to_gts
 
-        present = masks.reshape(num_gts, num_frames, -1).any(dim=-1)  # (num_gts, T)
+        sentinel = torch.as_tensor(ABSENT_BOX_SENTINEL, dtype=boxes.dtype, device=boxes.device)
+        present = (boxes != sentinel).any(dim=-1)  # (num_gts, T)
 
         for gt_idx in range(num_gts):
             appears_at = torch.nonzero(present[gt_idx], as_tuple=True)[0]
@@ -99,11 +98,12 @@ class ConsistentHungarianMatcher(nn.Module):
     def forward(self, outputs: dict, targets: list[dict]) -> list[tuple[torch.Tensor, torch.Tensor]]:
         """
         Args:
-            outputs: dict with "mask_logits": (B, T, num_queries, H, W)
+            outputs: dict with "box_logits": (B, T, num_queries, 5) --
+                (cx, cy, w, h, objectness_logit) per query
             targets: list of length B (one per clip), each a dict with
-                "masks": (num_gts, T, H, W) float/bool masks, ALREADY at
-                         mask_logits' (H, W) resolution (see module
-                         docstring -- downsampling is the caller's job)
+                "boxes": (num_gts, T, 4) in (cx, cy, w, h), with
+                ABSENT_BOX_SENTINEL marking frames where that instance isn't
+                present
 
         Returns:
             List of length B of (pred_idx, gt_idx) int64 tensors: one
@@ -111,13 +111,13 @@ class ConsistentHungarianMatcher(nn.Module):
             first-appearance frame. Query indices already claimed by an
             earlier-appearing track are excluded from later matches.
         """
-        mask_logits = outputs["mask_logits"]
+        box_logits = outputs["box_logits"]
 
         results = []
-        for b in range(mask_logits.shape[0]):
-            gt_masks = targets[b]["masks"]  # (num_gts, T, H, W)
+        for b in range(box_logits.shape[0]):
+            gt_boxes = targets[b]["boxes"]  # (num_gts, T, 4)
 
-            frame_to_gts = self._first_appearance_frames(gt_masks)
+            frame_to_gts = self._first_appearance_frames(gt_boxes)
             need_match_frames = sorted(frame_to_gts.keys())
 
             used_query_idx: list[int] = []
@@ -133,7 +133,7 @@ class ConsistentHungarianMatcher(nn.Module):
                 # first frame (used_query_idx empty) this is a no-op and the
                 # result is identical to a plain FrameHungarianMatcher call.
                 pred_idx, gt_idx = self._match_excluding(
-                    mask_logits[b, f], gt_masks[used_gt, f], used_query_idx,
+                    box_logits[b, f, :, :4].sigmoid(), gt_boxes[used_gt, f], used_query_idx,
                 )
 
                 used_query_idx.extend(pred_idx.tolist())
@@ -149,35 +149,32 @@ class ConsistentHungarianMatcher(nn.Module):
 
     def _match_excluding(
         self,
-        frame_mask_logits: torch.Tensor,
-        masks: torch.Tensor,
+        frame_pred_boxes: torch.Tensor,
+        boxes: torch.Tensor,
         forbidden_query_idx: list[int],
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Same cost computation as FrameHungarianMatcher.forward, but rows
         in `forbidden_query_idx` are excluded from assignment. Needed because
         pinning requires re-solving the LSAP once earlier frames have
         claimed some query slots -- a plain FrameHungarianMatcher call has no
-        way to forbid rows."""
-        num_queries = frame_mask_logits.shape[0]
+        way to forbid rows.
 
-        out_mask = frame_mask_logits.unsqueeze(1)  # (num_queries, 1, H, W)
-        tgt_mask = masks.to(out_mask).unsqueeze(1)  # (num_gts, 1, H, W)
-
-        point_coords = torch.rand(1, self.frame_matcher.num_points, 2, device=out_mask.device)
-        tgt_mask = point_sample(
-            tgt_mask, point_coords.repeat(tgt_mask.shape[0], 1, 1).to(tgt_mask), align_corners=False
-        ).flatten(1)
-        out_mask = point_sample(
-            out_mask, point_coords.repeat(out_mask.shape[0], 1, 1).to(out_mask), align_corners=False
-        ).flatten(1)
+        frame_pred_boxes MUST already be sigmoid'd to [0,1] coordinates by
+        the caller (box_head's raw output is unbounded, see query_head.py --
+        comparing raw logits against [0,1]-normalized GT boxes via L1/GIoU
+        cost is meaningless and silently produces wrong matches; caught via
+        a direct unit test where a deliberately-exact-match query lost to an
+        all-zero-logit query whose sigmoid(0)=0.5 happened to be closer to
+        GT in RAW logit space than the correct query's own raw (pre-sigmoid)
+        values)."""
+        num_queries = frame_pred_boxes.shape[0]
 
         with torch.autocast("cuda", enabled=False):
-            out_mask = out_mask.float()
-            tgt_mask = tgt_mask.float()
-            cost_mask = batch_sigmoid_ce_loss(out_mask, tgt_mask)
-            cost_dice = batch_dice_loss(out_mask, tgt_mask)
+            out_box = frame_pred_boxes.float()
+            tgt_box = boxes.to(out_box)
+            cost_bbox, cost_giou = batch_box_cost(out_box, tgt_box)
 
-        C = self.frame_matcher.cost_mask * cost_mask + self.frame_matcher.cost_dice * cost_dice
+        C = self.frame_matcher.cost_bbox * cost_bbox + self.frame_matcher.cost_giou * cost_giou
         C = C.reshape(num_queries, -1).cpu()
         if forbidden_query_idx:
             C[forbidden_query_idx, :] = 1e6

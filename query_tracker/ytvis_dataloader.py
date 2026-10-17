@@ -2,15 +2,30 @@
 Simple self-contained YTVIS dataloader: JSON annotations -> PyTorch tensors.
 
 Loads video frames and per-instance masks from a YTVIS-style annotation JSON,
-forces every mask's label to 1, decodes RLE/polygon segmentations to binary
-masks, and samples a fixed number of frames per clip (up- or down-sampling as
-needed).
+decodes RLE/polygon segmentations to binary masks, and samples a fixed
+number of frames per clip (up- or down-sampling as needed). Also derives a
+tight bounding box per instance per frame from each decoded mask (see
+_mask_to_bbox) -- the model trains on BOXES, not masks (see query_head.py's
+module docstring for why), but the box is DERIVED from the mask annotation
+at load time rather than needing a separate box-native annotation source;
+both "masks" and "boxes" are returned by __getitem__.
+
+Each instance's "labels" entry is 1 (reconstructable/positive) or 0
+(rejected-but-valid-mask/negative), read from its annotation's category_id
+(see CATEGORY_RECONSTRUCTABLE below and utils/build_annotations.py's module
+docstring, "Object gate") -- NOT forced to 1 unconditionally. A rejected
+instance still gets full mask/box decoding and a real GT box (it's a real,
+valid-mask object), it's only the classification TARGET that differs; see
+criterion.py's loss_labels for how "labels"=0 is actually consumed (its
+matched query's class-loss term is excluded entirely, not trained toward
+either 0 or 1).
 
 Frames are resized inside __getitem__ (parallelized across DataLoader
 workers) using the exact same crop-to-supported-aspect-ratio + resize math as
 `vggt_omega.utils.load_fn.load_and_preprocess_images`, so the aggregator's
-`forward` never has to preprocess images itself. Masks are cropped/resized
-identically to their frame so they stay pixel-aligned.
+`forward` never has to preprocess images itself. Masks (and the boxes
+derived from them) are cropped/resized identically to their frame so they
+stay pixel-aligned.
 
 No detectron2 dependency. Only needs: torch, numpy, pillow, pycocotools.
 
@@ -22,7 +37,7 @@ YTVIS JSON schema expected:
   "annotations": [
     {"id", "video_id", "category_id", "segmentations": [seg_or_null per frame]}
   ],
-  "categories": [...]                       # ignored; all labels forced to 1
+  "categories": [...]                       # ignored; "labels" is derived from category_id instead
 }
 Each `segmentations[frame]` is either a COCO RLE dict, a list of polygons, or
 null/empty when the instance is absent in that frame.
@@ -33,6 +48,7 @@ import os
 import random
 from collections import defaultdict
 
+import cv2
 import numpy as np
 import torch
 from PIL import Image
@@ -40,6 +56,88 @@ from pycocotools import mask as mask_util
 
 from vggt_omega.utils.load_fn import compute_target_shape
 from query_tracker.config import CONFIG
+
+# Sentinel (cx, cy, w, h) marking a frame where a GT instance is NOT present
+# -- a box has no natural "all-zero = absent" convention the way a mask does
+# ((0,0,0,0) is a degenerate but otherwise valid box, e.g. a real object
+# collapsed to a single point), so an explicit out-of-range sentinel is used
+# instead. Consumed by consistent_matcher.py's _first_appearance_frames and
+# criterion.py's loss_labels' frame-presence check.
+ABSENT_BOX_SENTINEL = (-1.0, -1.0, -1.0, -1.0)
+
+# Matches utils/build_annotations.py's CATEGORY_RECONSTRUCTABLE -- a GT
+# instance with this category_id is a confirmed-positive (reconstructable)
+# object and gets "labels"=1 below; every other category_id (e.g.
+# CATEGORY_REJECTED) is a real, valid-mask object the pipeline nonetheless
+# rejected, and gets "labels"=0 -- it still gets full box/mask supervision
+# (see criterion.py's loss_boxes), just not positive classification
+# pressure (see criterion.py's loss_labels).
+CATEGORY_RECONSTRUCTABLE = 1
+
+
+def _largest_component(mask: np.ndarray, min_area_ratio: float = 0.05) -> np.ndarray:
+    """mask: (H, W) uint8/bool. Returns a (H, W) bool mask keeping every
+    8-connected component whose area is at least `min_area_ratio` of the
+    LARGEST component's area, dropping only components smaller than that
+    (relative to the mask's own biggest region, not an absolute pixel
+    count -- so this scales with the object/frame's own resolution).
+
+    Needed because these annotations' masks occasionally have a genuine,
+    small, disconnected stray region far from the main object -- e.g. video
+    54's id=83 (a held cup) at frame 92 also has a few dozen stray
+    foreground pixels near an unrelated second person's face, presumably
+    from the upstream video mask propagation briefly confusing a visually
+    similar nearby object for a frame or two (confirmed visually via
+    utils/check_annotations.py --force-masks). A per-pixel loss barely
+    notices a handful of wrong pixels, but _mask_to_bbox's plain min/max of
+    ALL nonzero pixels is not robust to this at all -- one stray pixel far
+    away stretches the box to cover both the real object and the noise.
+
+    An earlier version of this function kept ONLY the single largest
+    component unconditionally -- wrong, because some instances are
+    genuinely multi-region in a given frame (e.g. video 54's id=81, a tray
+    track, had components of area 591/17393/148536/19541 at frame 92: two
+    substantial, real regions -- likely two physically separate trays --
+    plus two small ones, most likely partial-occlusion fragments of the
+    same trays rather than noise). Keeping only the largest would have
+    silently dropped the second tray's mask/box coverage entirely. The
+    ratio threshold (default 5%) keeps both large regions here (19541 /
+    148536 ~= 13%) while still dropping the kind of tiny, far-below-5%
+    stray blob that motivated this function in the first place (id=83's
+    stray region there was on the order of 1% of the main blob's area).
+    """
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(
+        mask.astype(np.uint8), connectivity=8,
+    )
+    if num_labels <= 2:  # 0 or 1 foreground component (plus background) -- nothing to filter
+        return mask.astype(bool)
+    areas = stats[1:, cv2.CC_STAT_AREA]  # skip label 0 (background)
+    largest_area = areas.max()
+    keep_labels = {1 + i for i, area in enumerate(areas) if area >= min_area_ratio * largest_area}
+    return np.isin(labels, list(keep_labels))
+
+
+def _mask_to_bbox(mask: np.ndarray) -> np.ndarray:
+    """mask: (H, W) uint8/bool. Returns a (4,) float32 array [cx, cy, w, h]
+    normalized to [0,1] by (H, W) -- the tight bounding box of the LARGEST
+    connected component of mask's nonzero pixels (see _largest_component),
+    or ABSENT_BOX_SENTINEL if mask is entirely zero (see that constant's
+    docstring for why an explicit sentinel is needed for boxes, unlike
+    masks). Same tight-bbox-from-nonzero-pixels primitive as
+    utils/extract_objects.py's _mask_bbox_with_padding, without the padding
+    step (padding is a visualization/crop-export concern, not a training-
+    target concern)."""
+    height, width = mask.shape
+    if not mask.any():
+        return np.array(ABSENT_BOX_SENTINEL, dtype=np.float32)
+    ys, xs = np.nonzero(_largest_component(mask))
+    x1, x2 = xs.min(), xs.max() + 1
+    y1, y2 = ys.min(), ys.max() + 1
+    cx = (x1 + x2) / 2.0 / width
+    cy = (y1 + y2) / 2.0 / height
+    w = (x2 - x1) / width
+    h = (y2 - y1) / height
+    return np.array([cx, cy, w, h], dtype=np.float32)
 
 
 def _aspect_ratio_crop_box(width, height, min_aspect_ratio=0.5, max_aspect_ratio=2.0):
@@ -221,7 +319,16 @@ class YTVISDataset(torch.utils.data.Dataset):
         images = torch.stack(images, dim=0)  # (T, 3, target_h, target_w)
 
         # --- Decode masks at the real (H, W), then crop/resize to match frames ---
+        # Masks are still decoded (even though the model trains on BOXES,
+        # not masks, see query_head.py's module docstring) because boxes are
+        # DERIVED from them below -- annotations.json stores RLE/polygon
+        # segmentations, not native boxes, so there's no way to skip this
+        # decode step. masks is also kept in the returned dict (not just an
+        # intermediate) -- cheap, and useful for check_annotations.py and
+        # any future debugging.
         masks_per_instance = []
+        boxes_per_instance = []
+        labels_per_instance = []
         for ann in annos:
             segs = ann["segmentations"]
             frame_masks = [_decode_segmentation(segs[f], H, W) for f in idxs]
@@ -230,21 +337,31 @@ class YTVISDataset(torch.utils.data.Dataset):
             if frame_masks.any():
                 frame_masks = _resize_masks(frame_masks, crop_box, target_h, target_w)
                 masks_per_instance.append(torch.from_numpy(frame_masks))
+                frame_boxes = np.stack([_mask_to_bbox(m) for m in frame_masks], axis=0)  # (T, 4)
+                boxes_per_instance.append(torch.from_numpy(frame_boxes))
+                # category_id defaults to CATEGORY_RECONSTRUCTABLE (positive)
+                # for any annotations.json that predates the 3-way split and
+                # never set it at all.
+                labels_per_instance.append(
+                    1 if ann.get("category_id", CATEGORY_RECONSTRUCTABLE) == CATEGORY_RECONSTRUCTABLE else 0
+                )
 
         if masks_per_instance:
             masks = torch.stack(masks_per_instance, dim=0).to(torch.uint8)  # (N, T, target_h, target_w)
+            boxes = torch.stack(boxes_per_instance, dim=0).to(torch.float32)  # (N, T, 4)
+            labels = torch.tensor(labels_per_instance, dtype=torch.long)  # (N,)
         else:
             masks = torch.zeros((0, self.num_frames, target_h, target_w), dtype=torch.uint8)
-
-        N = masks.shape[0]
-        labels = torch.ones(N, dtype=torch.long)  # every mask's label is 1
+            boxes = torch.zeros((0, self.num_frames, 4), dtype=torch.float32)
+            labels = torch.zeros((0,), dtype=torch.long)
 
         return {
             "video_id": video["id"],
             "frame_idx": idxs,
             "image": images,     # (T, 3, target_h, target_w)
             "masks": masks,      # (N, T, target_h, target_w)
-            "labels": labels,    # (N,)  all ones
+            "boxes": boxes,      # (N, T, 4) -- (cx, cy, w, h) normalized [0,1], ABSENT_BOX_SENTINEL where absent
+            "labels": labels,    # (N,) -- 1 = reconstructable (positive), 0 = rejected-but-valid-mask (negative)
             "height": target_h,
             "width": target_w,
         }
@@ -289,3 +406,4 @@ if __name__ == "__main__":
                 f"frames {sample['frame_idx']}"
             )
         break
+

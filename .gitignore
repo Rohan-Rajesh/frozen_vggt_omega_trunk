@@ -27,3 +27,6 @@ output_viz/
 annotations/
 nymeria_vis/
 objects_viz/
+temp/
+output_viz_box/
+mvsam3d_out/

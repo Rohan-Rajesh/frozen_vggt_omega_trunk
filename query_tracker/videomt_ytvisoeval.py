@@ -97,11 +97,21 @@ class YTVOSeval:
                     if a:
                         rle = coco.annToRLE(ann, i)
                         ann['segmentations'][i] = rle
+        def _setAvgArea(anns):
+            # avg_area is mask/box-agnostic (just averages ann['areas'],
+            # already populated by ytvis_gt_dt.py regardless of iouType) --
+            # split out from _toMask so it's computed for EVERY iouType, not
+            # just 'segm'. Originally only ran inside the 'segm'-gated
+            # _toMask call, silently leaving avg_area unset (a KeyError in
+            # evaluateVid) for 'bbox' mode -- the bbox iouType support this
+            # module's signature already advertised was never actually
+            # exercised end-to-end before the mask-to-box conversion.
+            for ann in anns:
                 l = [a for a in ann['areas'] if a]
                 if len(l)==0:
                   ann['avg_area'] = 0
                 else:
-                  ann['avg_area'] = np.array(l).mean() 
+                  ann['avg_area'] = np.array(l).mean()
         p = self.params
         if p.useCats:
             gts=self.cocoGt.loadAnns(self.cocoGt.getAnnIds(vidIds=p.vidIds, catIds=p.catIds))
@@ -114,6 +124,8 @@ class YTVOSeval:
         if p.iouType == 'segm':
             _toMask(gts, self.cocoGt)
             _toMask(dts, self.cocoDt)
+        _setAvgArea(gts)
+        _setAvgArea(dts)
         # set ignore flag
         for gt in gts:
             gt['ignore'] = gt['ignore'] if 'ignore' in gt else 0
@@ -200,17 +212,32 @@ class YTVOSeval:
         # compute iou between each dt and gt region
         iscrowd = [int(o['iscrowd']) for o in gt]
         #ious = maskUtils.iou(d,g,iscrowd)
+        def _box_intersection_union(box_d, box_g):
+            # box_d/box_g: [x, y, w, h]. Returns (intersection_area, union_area).
+            xd, yd, wd, hd = box_d
+            xg, yg, wg, hg = box_g
+            ix1, iy1 = max(xd, xg), max(yd, yg)
+            ix2, iy2 = min(xd + wd, xg + wg), min(yd + hd, yg + hg)
+            inter = max(ix2 - ix1, 0.0) * max(iy2 - iy1, 0.0)
+            union = wd * hd + wg * hg - inter
+            return inter, union
+
         def iou_seq(d_seq, g_seq):
             i = .0
             u = .0
             for d, g in zip(d_seq, g_seq):
                 if d and g:
-                    i += maskUtils.area(maskUtils.merge([d, g], True))
-                    u += maskUtils.area(maskUtils.merge([d, g], False))
+                    if p.iouType == 'bbox':
+                        di, du = _box_intersection_union(d, g)
+                        i += di
+                        u += du
+                    else:
+                        i += maskUtils.area(maskUtils.merge([d, g], True))
+                        u += maskUtils.area(maskUtils.merge([d, g], False))
                 elif not d and g:
-                    u += maskUtils.area(g)
+                    u += (g[2] * g[3]) if p.iouType == 'bbox' else maskUtils.area(g)
                 elif d and not g:
-                    u += maskUtils.area(d)
+                    u += (d[2] * d[3]) if p.iouType == 'bbox' else maskUtils.area(d)
             if not u > .0:
                 print("Mask sizes in video {} and category {} may not match!".format(vidId, catId))
             iou = i / u if u > .0 else .0
@@ -563,3 +590,4 @@ class Params:
         self.iouType = iouType
         # useSegm is deprecated
         self.useSegm = None
+
