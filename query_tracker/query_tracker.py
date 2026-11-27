@@ -24,8 +24,8 @@ ytvis_dataloader.build_dataloader's args by hand.
 
 Pass `query_head_checkpoint_path` to warm-start QueryHead's L2 blocks and
 norm from a trimmed VidEoMT checkpoint (see `load_query_head_warmstart`'s
-docstring for exactly which keys transfer -- box_head/class_head have no
-VidEoMT counterpart and always train from random init).
+docstring for exactly which keys transfer -- box_head has no VidEoMT
+counterpart and always trains from random init, as does track_class_head).
 """
 
 import os
@@ -38,6 +38,7 @@ from vggt_omega.models.aggregator import Aggregator
 from vggt_omega.utils.patch_tokens import frames_to_patch_tokens
 from query_tracker.config import CONFIG
 from query_tracker.query_head import QueryHead
+from query_tracker.track_class_head import TrackClassHead
 from query_tracker.ytvis_dataloader import build_dataloader
 
 _ANNOTATIONS_FILENAME = "annotations.json"
@@ -93,11 +94,12 @@ def load_query_head_warmstart(query_head: QueryHead, checkpoint_path: str) -> No
     fuse_queries' frame-to-frame recurrence).
 
     VidEoMT's checkpoint also contains `mask_head.*`/`upscale.*`/
-    `class_head.weight`/`.bias`, which are all skipped (mask_head/upscale
+    `class_head.weight`/`.bias`, which are all skipped (mask_head/upscale/
     have no counterpart at all in this box-regression model -- see
     query_head.py's module docstring, "BOX REGRESSION, NOT MASK
-    PREDICTION"; class_head is shape-mismatched, a different architecture
-    entirely) via the same skipped_no_param/skipped_shape_mismatch paths as
+    PREDICTION"; class_head no longer exists here at all -- per-frame
+    classification was removed, see query_head.py's "OBJECTNESS, NOT
+    RECONSTRUCTABILITY") via the same skipped_no_param/skipped_shape_mismatch paths as
     any other unmatched key, with a warning, not an error. `box_head` has no
     VidEoMT counterpart either and always trains from random init.
 
@@ -188,6 +190,15 @@ class QueryTracker(nn.Module):
         if query_head_checkpoint_path is not None:
             load_query_head_warmstart(self.query_head, query_head_checkpoint_path)
 
+        # Clip-level reconstructability classifier. NOT called from
+        # forward(): it scores whole ASSEMBLED tracks, which only exist
+        # after windowed inference has matched detections across windows
+        # (see utils/visualize.py's _run_windowed_inference) or, in
+        # training, after the matcher has paired queries to GT tracks (see
+        # criterion.py's loss_track_class). Owned here so it lives in the
+        # model's state_dict/parameters like any other trained module.
+        self.track_class_head = TrackClassHead()
+
         self._frozen_query_head_modules: list[nn.Module] = []
 
     def train(self, mode: bool = True) -> "QueryTracker":
@@ -196,7 +207,7 @@ class QueryTracker(nn.Module):
         sets `.training` on every submodule, so a bare `super().train()`
         would silently flip it back to train mode (e.g. if a validation
         loop calls model.eval() then model.train() to resume). Also
-        re-pins any QueryHead submodules frozen via freeze_mask_branch()
+        re-pins any QueryHead submodules frozen via freeze_box_branch()
         for the same reason."""
         super().train(mode)
         self.aggregator.eval()
@@ -204,21 +215,32 @@ class QueryTracker(nn.Module):
             module.eval()
         return self
 
-    def freeze_mask_branch(self) -> None:
-        """Freezes everything upstream of class_head (requires_grad=False +
-        pinned eval mode) for a class-head-only fine-tune stage: q/
-        query_updater (recurrent query fusion, feeds into blocks), blocks,
-        and box_head. Only query_head.class_head is left trainable. q/
-        query_updater are frozen alongside blocks -- not left trainable --
-        because they feed blocks' input; changing them while blocks stays
-        frozen would perturb output_queries in a way blocks was never
-        trained to handle, working against a clean class-head-only
-        fine-tune. Mirrors the frozen-aggregator pattern above. See train()
-        for why the pinned-eval set is tracked in
-        self._frozen_query_head_modules rather than hardcoded there."""
+    def freeze_box_branch(self) -> None:
+        """Freeze the entire box branch, leaving only track_class_head
+        trainable -- the PHASE 2 setup.
+
+        Freezes q/query_updater (recurrent query fusion), blocks,
+        projection, and box_head (requires_grad=False + pinned eval mode).
+        q/query_updater are frozen alongside blocks rather than left
+        trainable because they feed blocks' input; changing them while
+        blocks stays frozen would perturb output_queries in a way blocks
+        was never trained to handle.
+
+        Why this makes phase 2 cheap AND correct: with the box branch
+        frozen, every input TrackClassHead consumes (per-frame boxes +
+        objectness) is deterministic given the clip, so the class head is
+        learning against a FIXED feature distribution rather than chasing a
+        moving target. That is also what makes it safe to train the two
+        heads in separate phases at different frame spans (5-frame
+        contiguous clips for boxes, longer strided spans for tracks) --
+        see track_class_head.py's subsample_frame_indices.
+
+        Mirrors the frozen-aggregator pattern above. See train() for why the
+        pinned-eval set is tracked in self._frozen_query_head_modules."""
         modules = [
             self.query_head.q, self.query_head.query_updater,
-            self.query_head.blocks, self.query_head.box_head,
+            self.query_head.blocks, self.query_head.projection,
+            self.query_head.box_head,
         ]
         for module in modules:
             module.eval()
@@ -246,8 +268,11 @@ class QueryTracker(nn.Module):
         Returns dict with:
           "patch_tokens": (B, T, N, 2*embed_dim), camera/register tokens stripped.
           "box_logits":   (B, T, num_queries, 5) -- (cx, cy, w, h, objectness_logit).
-          "class_logits": (B, T, num_queries) -- see QueryHead.predict_class_logits
-                          and postprocess.py's classifier_scores.
+          No "class_logits": per-frame classification was removed (see
+                          query_head.py's "OBJECTNESS, NOT RECONSTRUCTABILITY").
+                          Per-frame occupancy is box_logits[..., 4]; clip-level
+                          reconstructability is self.track_class_head, scored on
+                          ASSEMBLED tracks outside forward().
           "output_queries": (B, num_queries, query_dim) -- this clip's FINAL
                           frame's output_queries; pass as the next windowed
                           call's initial_output_queries (see above).
@@ -294,6 +319,21 @@ def load_query_tracker_checkpoint(
     Returns the raw loaded checkpoint dict (e.g. for reading "step").
     """
     checkpoint = torch.load(checkpoint_path, map_location=device)
+
+    # TrackClassHead's input width depends on which CACHE it was trained on:
+    # a geometry-only cache gives TRACK_FEATURE_DIM features per frame, an
+    # appearance-augmented one gives TRACK_FEATURE_DIM + APPEARANCE_DIM (see
+    # track_class_head.py's "APPEARANCE"). QueryTracker.__init__ cannot know
+    # which, so it builds the default width and this rebuilds the head to
+    # match the checkpoint. Without it, loading an appearance-trained
+    # checkpoint dies inside load_state_dict with a bare "size mismatch for
+    # track_class_head.input_proj.weight", which says nothing about the
+    # actual cause.
+    head_weight = checkpoint.get("model", {}).get("track_class_head.input_proj.weight")
+    if head_weight is not None:
+        ckpt_feature_dim = int(head_weight.shape[1])
+        if ckpt_feature_dim != model.track_class_head.input_proj.in_features:
+            model.track_class_head = TrackClassHead(feature_dim=ckpt_feature_dim).to(device)
     incompatible = model.load_state_dict(checkpoint["model"], strict=False)
     unexpected = [
         key for key in incompatible.unexpected_keys if not key.startswith(_FROZEN_SUBMODULE_PREFIXES)

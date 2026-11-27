@@ -74,26 +74,33 @@ segmentation. If MV-SAM3D needs pixel-accurate silhouettes, a separate
 mask-refinement pass (e.g. SAM prompted by this box) would need to run on
 this output; out of scope here.
 
---keep-threshold: TWO SEPARATE FILTERS, TRACK-LEVEL AND PER-FRAME
+--keep-threshold: TWO SEPARATE FILTERS, ANSWERING DIFFERENT QUESTIONS
 -----------------------------------------------------------------------
-_run_windowed_inference applies --keep-threshold TWICE, at two different
-granularities, both gated on the same flag value:
-  1. Track-level (inside _run_windowed_inference / postprocess_query_
-     predictions): a track's classifier score is its window classifier
-     logits averaged over EVERY frame of EVERY window it appeared in
-     (classifier_scores' class_logits.sigmoid().mean(dim=0)). A track whose
-     average clears --keep-threshold is kept at all; one that doesn't is
-     dropped entirely, before this script ever sees it.
-  2. Per-frame (in this script's export loop, via the track_frame_scores
-     _run_windowed_inference now also returns): even a kept track can have
-     individual frames whose OWN classifier score falls at or below
-     --keep-threshold (e.g. a brief occlusion or motion-blur frame) while
-     the track's average stays above threshold. Such frames are excluded
-     from that object's images/ and mask output entirely (no symlink, no
-     RGBA file, not counted in the contiguous renumbering) -- the rest of
-     the track's frames are unaffected. This is distinct from a frame the
-     track was never predicted in at all (ABSENT_BOX_SENTINEL), which is
-     already excluded by the is_present check regardless of score.
+--keep-threshold is applied TWICE, at two granularities, against two
+genuinely different signals:
+
+  1. Track-level RECONSTRUCTABILITY (_run_windowed_inference's
+     track_scores): TrackClassHead's verdict on the whole assembled track
+     -- "is this object worth reconstructing?" -- read bidirectionally
+     from the track's entire box trajectory, one score per track, no time
+     axis. A track scoring at or below --keep-threshold is dropped
+     entirely. This is the decision that corresponds to what the
+     annotation pipeline actually labels (judge_accepted vs
+     judge_rejected), and it is what MV-SAM3D should receive objects for.
+
+  2. Per-frame OCCUPANCY (track_frame_scores): box_head's objectness at
+     that specific frame -- "is the object actually visible here?" Even a
+     track that is clearly worth reconstructing can have individual frames
+     where the object is occluded or motion-blurred; those frames are
+     excluded from that object's images/ and mask output (no symlink, no
+     RGBA file, not counted in the contiguous renumbering) while the rest
+     of the track is unaffected. Distinct from a frame the track was never
+     predicted in at all (ABSENT_BOX_SENTINEL), which the is_present check
+     already excludes regardless of score.
+
+These were a single conflated signal before the per-frame class_head was
+removed -- see query_head.py's "OBJECTNESS, NOT RECONSTRUCTABILITY" and
+track_class_head.py's module docstring.
 
 Usage:
     python -m query_tracker.utils.export_mvsam3d \
@@ -267,6 +274,7 @@ def main():
             keep_threshold=args.keep_threshold,
             nms_iou_threshold=nms_iou_threshold,
             min_box_area=args.min_box_area,
+            track_class_threshold=args.track_class_threshold,
             track_match_iou=args.track_match_iou,
             query_slot_bonus=args.query_slot_bonus,
             query_slot_min_iou=args.query_slot_min_iou,

@@ -69,13 +69,37 @@ def load_objects_jsonl(path: Path) -> dict[tuple[str, str, int], dict]:
     return rows
 
 
-def has_valid_mask(row: dict) -> bool:
+def has_valid_mask(row: dict, trust_rle: bool = False) -> bool:
     """A real mask exists if segmentation tracking actually produced frames
     with a mask -- rle_json being set is necessary but not sufficient (a
     no_mask object can still have an rle_json path recorded with
-    frames_with_mask == 0)."""
+    frames_with_mask == 0).
+
+    trust_rle=True drops the frames_with_mask requirement and accepts any
+    row with an rle_json path, leaving emptiness to be detected from the
+    DECODED masks downstream.
+
+    WHY THAT OPTION EXISTS. frames_with_mask is a cheap PROXY for "this RLE
+    actually contains masks", and some real objects.jsonl files do not carry
+    it at all. Measured on one such file: 9166 rows, 9166 with rle_json,
+    ZERO with frames_with_mask -- so the proxy failed closed and every one
+    of the 1786 rejected-stage rows was excluded, costing ~1226 rows that
+    DO carry a continuous regression target. The masks themselves were on
+    disk the whole time.
+
+    This is safe only because the consumer verifies emptiness directly:
+    build_annotations.py computes mask_util.area(rle) per frame and writes
+    None where it is zero, so a genuinely empty track still yields
+    all-None segmentations rather than a fabricated box. Keep the default
+    False -- a row whose metadata says "no mask" should stay excluded when
+    that metadata is present and trustworthy.
+    """
+    if not row.get("rle_json"):
+        return False
+    if trust_rle:
+        return True
     seg = row.get("segmentation") or {}
-    return bool(row.get("rle_json")) and (seg.get("frames_with_mask") or 0) > 0
+    return (seg.get("frames_with_mask") or 0) > 0
 
 
 def is_multi_instance(row: dict) -> bool:
@@ -85,12 +109,16 @@ def is_multi_instance(row: dict) -> bool:
     )
 
 
-def object_category(row: dict | None) -> int | None:
+def object_category(row: dict | None, trust_rle: bool = False) -> int | None:
     """Return the category_id this object should be annotated with, or None
     to exclude it entirely (see module docstring).
 
     row is None (no objects.jsonl row at all for this (batch_id, video,
     obj_id)) -> excluded, same as any other gate failure.
+
+    trust_rle is passed through to has_valid_mask: see its docstring for
+    when an objects.jsonl file omits frames_with_mask entirely and the
+    default gate therefore excludes every rejected-stage object.
     """
     if row is None:
         return None
@@ -100,7 +128,7 @@ def object_category(row: dict | None) -> int | None:
         return CATEGORY_RECONSTRUCTABLE
 
     if stage in _REJECTED_STAGES:
-        if not has_valid_mask(row) or is_multi_instance(row):
+        if not has_valid_mask(row, trust_rle=trust_rle) or is_multi_instance(row):
             return None
         return CATEGORY_REJECTED
 

@@ -1,0 +1,2 @@
+/mmfs1/gscratch/krishna/rohanr12/frozen_vggt_omega_trunk/query_tracker/track_class_head.py:347: UserWarning: enable_nested_tensor is True, but self.use_nested_tensor is False because encoder_layer.norm_first was True
+  self.encoder = nn.TransformerEncoder(encoder_layer, num_layers=num_layers)

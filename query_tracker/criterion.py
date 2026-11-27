@@ -59,8 +59,10 @@ to a constant no-object output. See query_head.py's module docstring
 ("CLASS_HEAD -- CONDITIONED ON BOX STATS") for the full design and its
 caveat: this conditioning approach was only ever CONFIRMED to work for the
 mask-era version (mask-derived stats), and its port to box-derived stats
-is unvalidated. `loss_class` (see loss_labels below) trains it with
-class_eos_coef-weighted BCE.
+is unvalidated. NOTE: that stats-conditioned class_head has since been
+REMOVED entirely -- see query_head.py's "OBJECTNESS, NOT
+RECONSTRUCTABILITY". This section is retained as history for why a
+free-floating classifier was avoided.
 
 `num_queries` is kept low (20, down from VidEoMT's original 200 -- see
 config.py's ModelConfig.num_queries docstring) for the same reason as
@@ -92,6 +94,7 @@ from torch import nn
 
 from query_tracker.config import CONFIG
 from query_tracker.matcher import batch_box_cost
+from query_tracker.track_class_head import presence_from_gt_boxes, track_features_from_boxes
 from query_tracker.ytvis_dataloader import ABSENT_BOX_SENTINEL
 
 
@@ -99,17 +102,26 @@ def default_weight_dict() -> dict[str, float]:
     return {
         "loss_bbox": CONFIG.criterion.loss_bbox_weight,
         "loss_giou": CONFIG.criterion.loss_giou_weight,
-        "loss_class": CONFIG.criterion.loss_class_weight,
+        "loss_objectness": CONFIG.criterion.loss_objectness_weight,
+        "loss_track_class": CONFIG.criterion.loss_track_class_weight,
     }
 
 
 class VideoSetCriterion(nn.Module):
-    """Computes L1 + GIoU box regression loss + a binary classification loss.
+    """L1 + GIoU box regression, per-frame objectness, per-track class loss.
 
-    Two steps:
+    Steps:
         1) Hungarian assignment between GT tracks and query predictions (via matcher).
         2) Supervise each matched (query, track) pair's box prediction over
-           all T frames of the clip.
+           all T frames of the clip (loss_boxes).
+        3) Supervise per-frame occupancy on every query slot, matched and
+           unmatched (loss_objectness).
+        4) Supervise per-TRACK reconstructability on matched tracks only
+           (loss_track_class), via a TrackClassHead the caller supplies.
+
+    Note (3) and (4) answer genuinely different questions and are split
+    deliberately -- see query_head.py's "OBJECTNESS, NOT
+    RECONSTRUCTABILITY" and track_class_head.py's module docstring.
     """
 
     def __init__(
@@ -125,13 +137,20 @@ class VideoSetCriterion(nn.Module):
             weight_dict: loss name -> relative weight (e.g. {"loss_bbox": 5,
                 "loss_giou": 2}). Defaults to `default_weight_dict()`
                 (CONFIG.criterion.loss_*_weight).
-            losses: subset of {"boxes", "labels"} to compute. Defaults to
-                CONFIG.criterion.losses (["boxes", "labels"]).
+            losses: subset of {"boxes", "objectness", "track_class"}.
+                Defaults to CONFIG.criterion.losses. Omitting "track_class"
+                is the normal setting for PHASE 1 (box/objectness training
+                with no TrackClassHead in the loop at all).
         """
         super().__init__()
         self.matcher = matcher
         self.weight_dict = weight_dict if weight_dict is not None else default_weight_dict()
         self.losses = losses if losses is not None else list(CONFIG.criterion.losses)
+        # Plain reference, not a registered submodule -- see
+        # set_track_class_head for why.
+        object.__setattr__(self, "track_class_head", None)
+        # Populated by loss_track_class for diagnostics (see there).
+        object.__setattr__(self, "last_track_class_stats", None)
 
     def loss_boxes(
         self,
@@ -213,7 +232,7 @@ class VideoSetCriterion(nn.Module):
             "loss_giou": loss_giou.sum() / num_masks,
         }
 
-    def loss_labels(
+    def loss_objectness(
         self,
         outputs: dict,
         targets: list[dict],
@@ -221,113 +240,184 @@ class VideoSetCriterion(nn.Module):
         num_masks: float,
         num_empty_masks: float,
     ) -> dict[str, torch.Tensor]:
-        """Binary classification loss for QueryHead.class_head -- see module
-        docstring's "CLASSIFIER". Every UNMATCHED query is supervised toward
-        target=0 (no object). MATCHED queries whose GT track's "labels"==1
-        (reconstructable/positive, see ytvis_dataloader.py) are supervised
-        with FRAME-AWARE targets from the matched GT track's own boxes at
-        this resolution: target=1 on frames where that GT track is present
-        (not ABSENT_BOX_SENTINEL), target=0 on frames where it is absent.
-        This avoids teaching "always object" on temporally absent frames
-        just because the query is clip-matched.
+        """Per-frame, per-query OCCUPANCY loss on box_head's objectness_logit
+        (box_logits[..., 4]).
 
-        A matched query whose GT track's "labels"==0 (a real, valid-mask
-        object the pipeline rejected -- see utils/build_annotations.py's
-        CATEGORY_REJECTED) is EXCLUDED from loss_class ENTIRELY: not added
-        to the matched(=1) term, and NOT folded into the unmatched/empty(=0)
-        term either, even though it's "matched" from loss_boxes' point of
-        view. It's a real object (gets box supervision, see loss_boxes), so
-        training the classifier to call it background would be a wrong
-        signal; it was rejected, so training toward positive would be
-        equally wrong. Zero classification gradient is the only target that
-        doesn't assert something false about it.
+        Targets:
+          - UNMATCHED query slots -> 0 on every frame (no object here).
+          - MATCHED query slots -> 1 on frames where the matched GT track is
+            actually present (not ABSENT_BOX_SENTINEL), 0 on frames where it
+            is absent. A clip-matched track genuinely is not there on frames
+            it does not appear in, so teaching "always object" for the whole
+            clip would be wrong.
 
-        class_eos_coef down-weights the (vastly more numerous) unmatched/
-        no-object targets' contribution, mirroring VidEoMT's own eos_coef.
+        IMPORTANT -- this is deliberately LABEL-AGNOSTIC: a matched track
+        counts as occupied regardless of whether it is CATEGORY_
+        RECONSTRUCTABLE or CATEGORY_REJECTED. A rejected object is still a
+        REAL object sitting in that query slot; the question "is something
+        here" has the same answer either way. Whether that something is
+        worth reconstructing is a separate question, asked once per track by
+        loss_track_class. This split is the whole point of the redesign (see
+        query_head.py's "OBJECTNESS, NOT RECONSTRUCTABILITY") -- the old
+        loss_labels conflated them and had to EXCLUDE rejected tracks
+        entirely to avoid asserting something false, which meant rejected
+        objects contributed no suppression signal at all.
 
-        num_masks: not used here -- included for a uniform get_loss call
-        signature across all loss_* methods, and because num_matched-
-        normalized quantities elsewhere in this class use the same name.
-        Matched-query terms are normalized by num_masks, unmatched by
-        num_empty_masks -- both are the SAME window-wide totals loss_boxes
-        uses, so loss_class's magnitude stays comparable across accumulation
-        windows the same way loss_bbox/loss_giou already do. Note num_masks
-        itself still counts EVERY matched GT track including labels==0 ones
-        (see loss_boxes -- box supervision is label-agnostic), so this
-        method's matched-term normalizer is deliberately not reduced to
-        match the (smaller) count of labels==1 matched queries actually
-        contributing to loss_class_matched's numerator -- consistent with
-        every other window-wide normalizer in this class being computed
-        once, label-agnostically, for all loss terms.
+        class_eos_coef down-weights the (more numerous) unmatched/no-object
+        targets, mirroring VidEoMT's eos_coef. Matched terms normalize by
+        num_masks, unmatched by num_empty_masks -- the same window-wide
+        totals loss_boxes uses, so magnitudes stay comparable across
+        gradient-accumulation windows.
         """
-        assert "class_logits" in outputs
-        src_logits_all = outputs["class_logits"]  # (B, T, Q)
-        num_queries = src_logits_all.shape[2]
+        assert "box_logits" in outputs
+        objectness_all = outputs["box_logits"][..., 4]  # (B, T, Q)
+        num_queries = objectness_all.shape[2]
+        device = objectness_all.device
 
         matched_logits_list = []
         matched_targets_list = []
         empty_logits_list = []
         for b, (pred_idx, gt_idx) in enumerate(indices):
-            # The matcher (ConsistentHungarianMatcher) runs its Hungarian
-            # assignment via scipy on CPU and returns CPU index tensors
-            # regardless of what device the model/targets live on -- confirmed
-            # in practice: this crashed multi-GPU training with "indices
-            # should be either on cpu or on the same device as the indexed
-            # tensor" the moment pred_idx (CPU) was indexed by a CUDA boolean
-            # mask derived from targets[b]["labels"] (moved to CUDA by
-            # train.py's _to_device). Move both to src_logits_all's device
-            # ONCE here so every indexing operation below (into src_logits_all,
-            # targets[b]["labels"], targets[b]["boxes"] -- all on the real
-            # device) is consistently on-device.
-            device = src_logits_all.device
+            # The matcher runs its Hungarian assignment via scipy on CPU and
+            # returns CPU index tensors regardless of the model's device --
+            # move them once here so every indexing op below is on-device
+            # (a CPU tensor indexed by a CUDA bool mask raises).
             pred_idx = pred_idx.to(device)
             gt_idx = gt_idx.to(device)
 
             unmatched_mask = torch.ones(num_queries, dtype=torch.bool, device=device)
             if pred_idx.numel() > 0:
                 unmatched_mask[pred_idx] = False
+                matched_logits_list.append(objectness_all[b, :, pred_idx].transpose(0, 1))  # (num_matched, T)
+                matched_boxes = targets[b]["boxes"][gt_idx]  # (num_matched, T, 4)
+                sentinel = torch.as_tensor(
+                    ABSENT_BOX_SENTINEL, dtype=matched_boxes.dtype, device=matched_boxes.device
+                )
+                present = (matched_boxes != sentinel).any(dim=-1)  # (num_matched, T)
+                matched_targets_list.append(present.to(objectness_all.dtype))
+            empty_logits_list.append(objectness_all[b, :, unmatched_mask].transpose(0, 1))
 
-                # Rejected (labels==0) matched GT tracks are excluded from
-                # loss_class entirely -- see this method's docstring. They
-                # still claimed a query slot (unmatched_mask above already
-                # excludes them from the no-object term too), so nothing
-                # about them reaches loss_class in either direction.
-                track_labels = targets[b]["labels"][gt_idx]  # (num_matched,)
-                positive_mask = track_labels == 1
-                if positive_mask.any():
-                    pos_pred_idx = pred_idx[positive_mask]
-                    pos_gt_idx = gt_idx[positive_mask]
-                    matched_logits_list.append(src_logits_all[b, :, pos_pred_idx].transpose(0, 1))  # (num_positive_matched, T)
-                    matched_boxes = targets[b]["boxes"][pos_gt_idx]  # (num_positive_matched, T, 4)
-                    sentinel = torch.as_tensor(
-                        ABSENT_BOX_SENTINEL, dtype=matched_boxes.dtype, device=matched_boxes.device
-                    )
-                    matched_target = (matched_boxes != sentinel).any(dim=-1)  # (num_positive_matched, T)
-                    matched_targets_list.append(matched_target.to(src_logits_all.dtype))
-            empty_logits_list.append(src_logits_all[b, :, unmatched_mask].transpose(0, 1))  # (num_unmatched, T)
-
-        # Mirror the mean-over-T-frames-first, THEN-sum-over-queries,
-        # THEN-divide-by-a-query-counting-normalizer convention every other
-        # loss in this class uses -- NOT flatten-then-sum-then-divide, which
-        # would double-count every unmatched/matched query T times relative
-        # to num_empty_masks/num_masks (both of which count queries, not
-        # query-frames -- see num_empty_masks_for). See the mask-era class-
-        # collapse investigation in memory for why this specific
-        # normalization convention was fixed here once already.
+        # mean-over-T-frames first, THEN sum over queries, THEN divide by a
+        # query-counting normalizer -- NOT flatten-sum-divide, which would
+        # double-count every query T times relative to num_masks/
+        # num_empty_masks (both count QUERIES, not query-frames). See
+        # num_empty_masks_for.
         empty_logits = torch.cat(empty_logits_list, dim=0)  # (N_empty, T)
-        empty_target = torch.zeros_like(empty_logits)
-        empty_loss = F.binary_cross_entropy_with_logits(empty_logits, empty_target, reduction="none")
-        loss_class_empty = CONFIG.criterion.class_eos_coef * empty_loss.mean(dim=1).sum() / num_empty_masks
+        empty_loss = F.binary_cross_entropy_with_logits(
+            empty_logits, torch.zeros_like(empty_logits), reduction="none"
+        )
+        loss_empty = CONFIG.criterion.class_eos_coef * empty_loss.mean(dim=1).sum() / num_empty_masks
 
         if not matched_logits_list:
-            return {"loss_class": loss_class_empty}
+            return {"loss_objectness": loss_empty}
 
         matched_logits = torch.cat(matched_logits_list, dim=0)  # (N_matched, T)
-        matched_target = torch.cat(matched_targets_list, dim=0)  # (N_matched, T), frame-aware 0/1
+        matched_target = torch.cat(matched_targets_list, dim=0)  # (N_matched, T)
         matched_loss = F.binary_cross_entropy_with_logits(matched_logits, matched_target, reduction="none")
-        loss_class_matched = matched_loss.mean(dim=1).sum() / num_masks
+        loss_matched = matched_loss.mean(dim=1).sum() / num_masks
 
-        return {"loss_class": loss_class_matched + loss_class_empty}
+        return {"loss_objectness": loss_matched + loss_empty}
+
+    def loss_track_class(
+        self,
+        outputs: dict,
+        targets: list[dict],
+        indices: list[tuple[torch.Tensor, torch.Tensor]],
+        num_masks: float,
+        num_empty_masks: float,
+    ) -> dict[str, torch.Tensor]:
+        """Per-TRACK reconstructability loss: one BCE term per matched
+        (query, GT track) pair for the whole clip -- NOT per frame.
+
+        Requires `self.track_class_head` to have been set (see
+        set_track_class_head). Raises if it hasn't, rather than silently
+        skipping, because a missing head here means phase-2 training is
+        quietly not training anything.
+
+        Only MATCHED tracks contribute. Unmatched query slots are not
+        scored at all: "is this reconstructable" is meaningless for a slot
+        holding no object, and suppressing empty slots is loss_objectness'
+        job. This is also what keeps the class balance healthy -- per
+        track the measured split is ~3753 accepted : 3301 rejected, versus
+        the severe imbalance the old per-query-per-frame formulation faced
+        (see track_class_head.py's "WHY SO SMALL").
+
+        Targets come from targets[b]["labels"]: 1 = CATEGORY_
+        RECONSTRUCTABLE, 0 = CATEGORY_REJECTED (see ytvis_dataloader.py).
+        Normalized by the number of matched tracks actually scored, NOT by
+        num_masks -- unlike the box/objectness losses, this term's
+        denominator and numerator range over exactly the same set, so a
+        window-wide num_masks would systematically under-weight it in
+        windows where some clips contributed no tracks.
+        """
+        if self.track_class_head is None:
+            raise RuntimeError(
+                "loss_track_class requires a TrackClassHead -- call "
+                "criterion.set_track_class_head(head) before including "
+                '"track_class" in `losses` (see VideoSetCriterion.__init__).'
+            )
+
+        box_logits_all = outputs["box_logits"]  # (B, T, Q, 5)
+        device = box_logits_all.device
+
+        logits_list = []
+        targets_list = []
+        for b, (pred_idx, gt_idx) in enumerate(indices):
+            if pred_idx.numel() == 0:
+                continue
+            pred_idx = pred_idx.to(device)
+            gt_idx = gt_idx.to(device)
+
+            track_boxes = box_logits_all[b][:, pred_idx]  # (T, num_matched, 5)
+            gt_boxes = targets[b]["boxes"][gt_idx]  # (num_matched, T, 4)
+            present = presence_from_gt_boxes(gt_boxes)  # (T, num_matched)
+
+            features = track_features_from_boxes(track_boxes, present)  # (T, num_matched, F)
+            logits_list.append(self.track_class_head(features))  # (num_matched,)
+            targets_list.append(targets[b]["labels"][gt_idx].to(box_logits_all.dtype))
+
+        if not logits_list:
+            # No matched tracks anywhere in this window (~10% of videos have
+            # zero surviving GT tracks). Return a real zero tied to the graph
+            # so .backward() still works under gradient accumulation.
+            return {"loss_track_class": box_logits_all.sum() * 0.0}
+
+        logits = torch.cat(logits_list, dim=0)  # (N_tracks,)
+        track_targets = torch.cat(targets_list, dim=0)  # (N_tracks,)
+
+        # Stash predictions for training diagnostics (train.py reads this).
+        # Without it there is NO visibility into whether this head is
+        # actually learning: the per-query "objectness" diagnostics report
+        # box_head's frozen output, not this classifier, so a head stuck at
+        # chance looks identical in the logs to one that is working.
+        with torch.no_grad():
+            probs = logits.sigmoid()
+            pred_positive = probs > 0.5
+            is_positive = track_targets > 0.5
+            object.__setattr__(self, "last_track_class_stats", {
+                "n": int(logits.numel()),
+                "prob_mean": float(probs.mean()),
+                "prob_pos_mean": float(probs[is_positive].mean()) if is_positive.any() else float("nan"),
+                "prob_neg_mean": float(probs[~is_positive].mean()) if (~is_positive).any() else float("nan"),
+                "accuracy": float((pred_positive == is_positive).float().mean()),
+                "frac_positive_target": float(is_positive.float().mean()),
+            })
+
+        loss = F.binary_cross_entropy_with_logits(logits, track_targets, reduction="mean")
+        return {"loss_track_class": loss}
+
+    def set_track_class_head(self, head: nn.Module | None) -> None:
+        """Attach (or detach) the TrackClassHead that loss_track_class uses.
+
+        Deliberately NOT a constructor arg and NOT registered as a
+        submodule: the head is owned by the model (QueryTracker), so
+        registering it here too would make it appear twice in
+        criterion.parameters(), double-count it in any optimizer built from
+        the criterion, and duplicate it in checkpoints. Assigning through
+        object.__setattr__ bypasses nn.Module's automatic submodule
+        registration to keep this a plain reference.
+        """
+        object.__setattr__(self, "track_class_head", head)
 
     def get_loss(
         self,
@@ -340,13 +430,15 @@ class VideoSetCriterion(nn.Module):
     ) -> dict[str, torch.Tensor]:
         if loss == "boxes":
             return self.loss_boxes(outputs, targets, indices, num_masks, num_empty_masks)
-        if loss == "labels":
-            return self.loss_labels(outputs, targets, indices, num_masks, num_empty_masks)
+        if loss == "objectness":
+            return self.loss_objectness(outputs, targets, indices, num_masks, num_empty_masks)
+        if loss == "track_class":
+            return self.loss_track_class(outputs, targets, indices, num_masks, num_empty_masks)
         raise AssertionError(f"do you really want to compute {loss} loss?")
 
     def num_empty_masks_for(self, num_queries: int, targets: list[dict]) -> float:
         """sum(num_queries - min(num_queries, num_gts)) over `targets` --
-        the total unmatched-query count loss_labels will normalize its
+        the total unmatched-query count loss_objectness will normalize its
         empty-query term by, computable with NO model forward pass (depends
         only on num_queries and each clip's GT track count, not on which
         queries end up matched or on any prediction content -- the matcher

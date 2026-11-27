@@ -1,9 +1,10 @@
 """
 Training loop for QueryTracker: frozen VGGT-Omega aggregator + QueryHead,
-trained with VideoSetCriterion (L1 + GIoU box regression loss for matched
-queries, and a binary classification loss for QueryHead.class_head -- see
-query_head.py's and criterion.py's module docstrings for why a classifier
-is needed and how it's scoped to avoid collapse), matched via
+trained with VideoSetCriterion (L1 + GIoU box regression for matched
+queries, per-frame occupancy BCE on box_head's objectness, and per-track
+reconstructability BCE on TrackClassHead -- see query_head.py's
+"OBJECTNESS, NOT RECONSTRUCTABILITY" for why those last two are separate),
+matched via
 ConsistentHungarianMatcher, and the AdamW + two-stage warmup-poly schedule
 from query_tracker/optim.py.
 
@@ -27,7 +28,7 @@ gradients are accumulated before one optimizer.step().
 The #1 correctness trap with this approach: VideoSetCriterion's losses are
 each normalized by a running total -- `num_masks` (total GT track count) for
 loss_bbox/loss_giou, `num_empty_masks` (total unmatched-query count) for
-loss_class's empty-query term -- *inside* the loss, before backward(). If
+loss_objectness's empty-query term -- *inside* the loss, before backward(). If
 each video's backward() call uses its own LOCAL normalizer, summing
 gradients across an accumulation window computes sum(loss_i / norm_i), NOT
 sum(loss_i) / sum(norm_i) -- these differ whenever norm_i varies across
@@ -90,7 +91,7 @@ from query_tracker.consistent_matcher import ConsistentHungarianMatcher
 from query_tracker.eval import run_evaluation
 from query_tracker.matcher import generalized_box_iou, box_cxcywh_to_xyxy
 from query_tracker.optim import build_optimizer, build_scheduler
-from query_tracker.postprocess import classifier_scores
+from query_tracker.postprocess import objectness_scores
 from query_tracker.query_tracker import _FROZEN_SUBMODULE_PREFIXES, QueryTracker
 from query_tracker.ytvis_dataloader import ABSENT_BOX_SENTINEL, YTVISDataset, collate_fn
 
@@ -172,14 +173,19 @@ def _matcher_quality_stats(matcher: torch.nn.Module, outputs: dict, targets: lis
     L1/GIoU cost only, see consistent_matcher.py -- matching itself stays
     box-only even with the classifier back, see that module's docstring)?
 
-    Reports classifier_scores (postprocess.py -- QueryHead.class_head's
-    actual sigmoid output, what keep_threshold gates on at inference) for
-    both matched and unmatched queries. A poor classifier_score on a
-    genuinely well-matched (high-IoU) query is a training-health red flag;
-    a high classifier_score on UNMATCHED queries (the vast majority) would
-    mean eval-time inference (which scores/keeps every query independently,
-    no matcher involved) is flooding results with false positives
+    Reports objectness_scores (postprocess.py -- box_head's objectness
+    sigmoid output, what keep_threshold gates on at inference) for both
+    matched and unmatched queries. A poor objectness score on a genuinely
+    well-matched (high-IoU) query is a training-health red flag; a high
+    objectness score on UNMATCHED queries (the vast majority) would mean
+    eval-time inference (which scores/keeps every query independently, no
+    matcher involved) is flooding results with candidate false positives
     regardless of matched-query quality.
+
+    NOTE this is OCCUPANCY, not reconstructability -- the latter is scored
+    per assembled track by TrackClassHead and is not observable from a
+    single training clip's per-query logits (see query_head.py's
+    "OBJECTNESS, NOT RECONSTRUCTABILITY").
 
     Returns {} if the clip has zero GT tracks (nothing to match).
     """
@@ -187,9 +193,8 @@ def _matcher_quality_stats(matcher: torch.nn.Module, outputs: dict, targets: lis
     pred_idx, gt_idx = indices[0]
 
     all_box_logits = outputs["box_logits"][0]  # (T, num_queries, 5)
-    all_class_logits = outputs["class_logits"][0]  # (T, num_queries)
     num_queries = all_box_logits.shape[1]
-    all_class_score = classifier_scores(all_class_logits)  # (num_queries,)
+    all_class_score = objectness_scores(all_box_logits)  # (num_queries,)
 
     unmatched_mask = torch.ones(num_queries, dtype=torch.bool, device=all_class_score.device)
     if pred_idx.numel() > 0:
@@ -262,22 +267,19 @@ def train(
     finetune_checkpoint: str | None = None,
     finetune_iters: int = CONFIG.train.finetune_iters,
     finetune_lr: float = CONFIG.optim.finetune_lr,
-    freeze_mask_branch: bool = False,
+    freeze_box_branch: bool = False,
     discard_class_head: bool = False,
 ) -> None:
     if resume_checkpoint and finetune_checkpoint:
         raise ValueError("--resume-checkpoint and --finetune-checkpoint are mutually exclusive")
     if discard_class_head and not finetune_checkpoint:
         raise ValueError("--discard-class-head requires --finetune-checkpoint")
-    if discard_class_head and freeze_mask_branch:
-        raise ValueError(
-            "--discard-class-head and --freeze-mask-branch are contradictory: discarding "
-            "class_head's warm-started weights only makes sense if it's actually trainable "
-            "(freeze_mask_branch leaves class_head trainable, but pairing this with a freshly-"
-            "reset class_head on TOP of a frozen box branch defeats the point of freezing -- "
-            "the box branch would still get zero benefit from Stage 2 data either way, so just "
-            "use --freeze-mask-branch alone without discarding class_head in that case)."
-        )
+    # NOTE: --discard-class-head + --freeze-box-branch used to be rejected as
+    # contradictory. Under the current two-phase design it is NOT: freezing a
+    # warm-started box branch and training a fresh track_class_head on top of
+    # it IS phase 2 (see query_tracker.py's freeze_box_branch). The flag is
+    # also now largely redundant for a pre-redesign checkpoint, which has no
+    # track_class_head keys to discard in the first place.
     if finetune_checkpoint:
         if finetune_iters <= 0:
             raise ValueError("finetune_iters must be positive")
@@ -310,17 +312,17 @@ def train(
             verbose=is_main,
             discard_class_head=discard_class_head,
         )
-    if freeze_mask_branch:
+    if freeze_box_branch:
         # Class-head-only fine-tune stage: freeze everything upstream of
         # class_head (q/query_updater/blocks/box_head), leaving only
         # class_head trainable. build_optimizer's get_llrd_param_groups
         # already filters by requires_grad, so this alone is sufficient to
         # exclude the frozen params from optimization -- no optimizer changes
         # needed. Must run before build_optimizer() below.
-        raw_model.freeze_mask_branch()
+        raw_model.freeze_box_branch()
         if is_main:
-            print("freeze_mask_branch: query_head.q/query_updater/blocks/box_head "
-                  "frozen; only class_head remains trainable")
+            print("freeze_box_branch: query_head.q/query_updater/blocks/projection/box_head "
+                  "frozen; only track_class_head remains trainable")
 
     model = raw_model
     if world_size > 1:
@@ -330,7 +332,27 @@ def train(
         )
 
     matcher = ConsistentHungarianMatcher()
-    criterion = VideoSetCriterion(matcher=matcher).to(device)
+    # PHASE SELECTION. freeze_box_branch is what distinguishes phase 2 (train
+    # the clip-level reconstructability head on a fixed, already-trained box
+    # branch) from phase 1 (train the box branch itself). The loss set must
+    # follow: leaving the phase-1 default ["boxes", "objectness"] active
+    # while the box branch is frozen would give track_class_head ZERO
+    # gradient and silently train nothing at all, which is why this is
+    # derived from the freeze flag rather than left to config.
+    if freeze_box_branch:
+        criterion_losses = ["track_class"]
+    else:
+        criterion_losses = list(CONFIG.criterion.losses)
+    criterion = VideoSetCriterion(matcher=matcher, losses=criterion_losses).to(device)
+    if "track_class" in criterion_losses:
+        # Plain reference, not a registered submodule -- raw_model already
+        # owns the head, so registering it on the criterion too would
+        # double-count it in optimizers/checkpoints (see
+        # VideoSetCriterion.set_track_class_head).
+        criterion.set_track_class_head(raw_model.track_class_head)
+    if is_main:
+        phase = "PHASE 2 (track-class head only)" if freeze_box_branch else "PHASE 1 (box branch)"
+        print(f"{phase}: losses={criterion_losses}", flush=True)
 
     # Captures output_queries (query_head.norm's output -- see query_head.py's
     # run_l2_blocks, where self.norm is applied once per L2 block, so within
@@ -439,7 +461,6 @@ def train(
         optimizer.zero_grad(set_to_none=True)
         window_losses = {k: 0.0 for k in criterion.weight_dict}
         last_box_logits = None
-        last_class_logits = None
         last_match_quality = {}
 
         # Pass 2: one forward+backward per LOCAL video, sharing the
@@ -458,7 +479,6 @@ def train(
             with sync_context:
                 outputs = model(sample["image"], patch_h, patch_w)
                 last_box_logits = outputs["box_logits"].detach()
-                last_class_logits = outputs["class_logits"].detach()
                 targets = [{"boxes": sample["boxes"], "labels": sample["labels"]}]
 
                 if is_last_in_window:
@@ -499,23 +519,15 @@ def train(
             if p.grad is not None
         ) ** 0.5
         class_head_weight_norm = sum(
-            p.detach().norm().item() ** 2 for p in raw_model.query_head.class_head.parameters()
+            p.detach().norm().item() ** 2 for p in raw_model.track_class_head.parameters()
         ) ** 0.5
         class_head_grad_norm = sum(
             p.grad.detach().norm().item() ** 2
-            for p in raw_model.query_head.class_head.parameters()
+            for p in raw_model.track_class_head.parameters()
             if p.grad is not None
         ) ** 0.5
-        class_head_query_proj_norm = (
-            raw_model.query_head.class_head.query_proj.weight.detach().norm().item()
-            if hasattr(raw_model.query_head.class_head, "query_proj")
-            else float("nan")
-        )
-        class_head_stats_proj_norm = (
-            raw_model.query_head.class_head.stats_proj.weight.detach().norm().item()
-            if hasattr(raw_model.query_head.class_head, "stats_proj")
-            else float("nan")
-        )
+        track_class_input_proj_norm = raw_model.track_class_head.input_proj.weight.detach().norm().item()
+        track_class_cls_token_norm = raw_model.track_class_head.cls_token.detach().norm().item()
         # query_updater is a plain Linear applied to Q_{t-1} in fuse_queries
         # (Q_t^F = query_updater(Q_{t-1}) + Q^lrn) -- its bias is a candidate
         # source of a growing shared/DC component in output_queries: a
@@ -526,14 +538,18 @@ def train(
         query_updater_weight_norm = raw_model.query_head.query_updater.weight.detach().norm().item()
         q_lrn_norm = raw_model.query_head.q.weight.detach().norm().item()
         if last_box_logits is not None:
-            # classifier_scores expects (T, Q); last_class_logits is
-            # (B, T, Q) with B=1 in practice (see QueryTracker's forward
-            # docstring).
-            objectness_scores = last_box_logits[0, ..., 4].sigmoid()  # (T, Q)
+            # Per-frame-per-query occupancy on the last local video.
+            # last_box_logits is (B, T, Q, 5) with B=1 in practice (see
+            # QueryTracker's forward docstring).
+            per_frame_objectness = last_box_logits[0, ..., 4].sigmoid()  # (T, Q)
             diag_min, diag_mean, diag_max = (
-                objectness_scores.min().item(), objectness_scores.mean().item(), objectness_scores.max().item()
+                per_frame_objectness.min().item(),
+                per_frame_objectness.mean().item(),
+                per_frame_objectness.max().item(),
             )
-            class_scores = classifier_scores(last_class_logits[0])
+            # Per-QUERY occupancy, time-averaged -- what keep_threshold
+            # actually gates on at inference (postprocess.py).
+            class_scores = objectness_scores(last_box_logits[0])  # (Q,)
             class_diag_min, class_diag_mean, class_diag_max = (
                 class_scores.min().item(), class_scores.mean().item(), class_scores.max().item()
             )
@@ -556,12 +572,18 @@ def train(
             elapsed = time.perf_counter() - train_start
             per_iter = elapsed / (step - run_start_step + 1)
             eta = datetime.timedelta(seconds=int(per_iter * (max_iters - step - 1)))
+            # Only the ACTIVE losses are populated (phase 1 vs phase 2, see
+            # criterion_losses above), so format whichever are present
+            # rather than hardcoding a fixed set.
+            loss_parts = "  ".join(
+                f"{name} {window_losses[name]:.4f}"
+                for name in ("loss_bbox", "loss_giou", "loss_objectness", "loss_track_class")
+                if name in window_losses
+            )
             print(
                 f"iter {step:6d}/{max_iters}  eta {eta}  "
                 f"total_loss {total_loss:.4f}  "
-                f"loss_bbox {window_losses['loss_bbox']:.4f}  "
-                f"loss_giou {window_losses['loss_giou']:.4f}  "
-                f"loss_class {window_losses['loss_class']:.4f}  "
+                f"{loss_parts}  "
                 f"lr {lr:.3e}  "
                 f"world_size {world_size}",
                 flush=True,
@@ -574,14 +596,27 @@ def train(
                 flush=True,
             )
             print(
-                f"    [diag] class_head weight_norm {class_head_weight_norm:.4f}  "
+                f"    [diag] track_class_head weight_norm {class_head_weight_norm:.4f}  "
                 f"grad_norm {class_head_grad_norm:.6f}  "
-                f"query_proj_w_norm {class_head_query_proj_norm:.4f}  "
-                f"stats_proj_w_norm {class_head_stats_proj_norm:.4f}  "
-                f"classifier_score(min/mean/max on last local video) "
+                f"input_proj_w_norm {track_class_input_proj_norm:.4f}  "
+                f"cls_token_norm {track_class_cls_token_norm:.4f}  "
+                f"objectness(min/mean/max per-query, time-avg) "
                 f"{class_diag_min:.4f}/{class_diag_mean:.4f}/{class_diag_max:.4f}",
                 flush=True,
             )
+            # The ACTUAL track classifier's behavior -- everything labeled
+            # "objectness" above is box_head's frozen output, not this head.
+            tc = getattr(criterion, "last_track_class_stats", None)
+            if tc is not None:
+                print(
+                    f"    [diag] track_class predictions (last local video): "
+                    f"n={tc['n']}  acc {tc['accuracy']:.4f}  "
+                    f"p(mean) {tc['prob_mean']:.4f}  "
+                    f"p(accepted) {tc['prob_pos_mean']:.4f}  "
+                    f"p(rejected) {tc['prob_neg_mean']:.4f}  "
+                    f"target_pos_frac {tc['frac_positive_target']:.4f}",
+                    flush=True,
+                )
             oq = last_output_queries_stats
             print(
                 f"    [diag] output_queries (query_head.norm's output) "
@@ -610,7 +645,7 @@ def train(
                 print(
                     f"    [diag] matcher quality (last local video): num_matched {mq['num_matched']}  "
                     f"IoU(min/mean/max) {mq['iou_min']:.4f}/{mq['iou_mean']:.4f}/{mq['iou_max']:.4f}  "
-                    f"classifier_score(mean) {mq['matched_class_score_mean']:.4f}",
+                    f"objectness(mean) {mq['matched_class_score_mean']:.4f}",
                     flush=True,
                 )
             elif mq:
@@ -625,7 +660,7 @@ def train(
                 # matched queries look.
                 print(
                     f"    [diag] UNMATCHED queries (n={mq['num_unmatched']}): "
-                    f"classifier_score mean {mq['unmatched_class_score_mean']:.4f}  "
+                    f"objectness mean {mq['unmatched_class_score_mean']:.4f}  "
                     f"max {mq['unmatched_class_score_max']:.4f}  "
                     f"frac > keep_threshold({CONFIG.eval.keep_threshold}) "
                     f"{mq['unmatched_frac_above_keep_threshold']:.4f}",
@@ -767,7 +802,7 @@ def _load_compatible_model_state(
     extra_allowed_missing_prefixes: additional prefixes allowed to be
     MISSING on top of the always-allowed ones above -- e.g.
     _load_finetune_checkpoint's discard_class_head passes
-    ("query_head.class_head.",) here, since it deliberately strips those
+    ("track_class_head.",) here, since it deliberately strips those
     keys from checkpoint["model"] before this function ever sees them."""
     if "model" not in checkpoint:
         raise ValueError(f"{checkpoint_path} has no 'model' state")
@@ -798,34 +833,66 @@ def _load_finetune_checkpoint(
 ) -> None:
     """Load model weights only; optimizer, scheduler, and step stay fresh.
 
-    discard_class_head=True drops every "query_head.class_head." key from
-    the checkpoint's state dict BEFORE loading, so class_head falls back to
-    QueryHead's fresh random init (StatsConditionedClassHead's own
-    __init__, never touched by this checkpoint) while every other
-    submodule -- box_head/blocks/q/query_updater -- still warm-starts from
-    the checkpoint normally. For a Stage 2 fine-tune whose Stage 1
-    class_head learned a decision boundary from a broader/mismatched source
-    distribution, that inherited boundary is a bias to unlearn under noisy
-    Stage 2 pressure rather than a useful prior -- a fresh class_head
-    shaped ONLY by Stage 2's real positive/negative signal removes that
-    confound, while the box branch still benefits from further Stage 2
-    training on domain-matched data."""
+    discard_class_head=True drops every "track_class_head." key from the
+    checkpoint's state dict BEFORE loading, so the head falls back to
+    TrackClassHead's fresh random init while every other submodule --
+    box_head/blocks/q/query_updater/projection -- still warm-starts
+    normally. Use it when a previously-trained track class head learned its
+    decision boundary from a mismatched source distribution and that
+    inherited boundary is a bias to unlearn rather than a useful prior.
+
+    OBSOLETE PER-FRAME class_head IS ALWAYS DROPPED
+    -------------------------------------------------------------------
+    A checkpoint saved BEFORE the per-frame class_head was removed (see
+    query_head.py's "OBJECTNESS, NOT RECONSTRUCTABILITY") contains
+    `query_head.class_head.*` keys that have no counterpart in this model
+    at all, and contains NO `track_class_head.*` keys. Both conditions
+    would otherwise make _load_compatible_model_state fail loudly as an
+    architecture mismatch.
+
+    That is the correct default for a genuine architecture change -- but
+    this ONE transition is deliberately warm-startable, because the entire
+    box branch (which is what phase 2 freezes and builds on) is unchanged
+    by the class-head redesign. The obsolete keys are therefore dropped
+    unconditionally here, and the brand-new track_class_head is always
+    allowed to be missing (it trains from scratch in phase 2 by design)."""
     checkpoint = torch.load(checkpoint_path, map_location=device)
+    checkpoint = dict(checkpoint)
+
+    # Always drop the obsolete per-frame class_head (see docstring above).
+    obsolete = [k for k in checkpoint["model"] if k.startswith("query_head.class_head.")]
+    if obsolete:
+        checkpoint["model"] = {
+            k: v for k, v in checkpoint["model"].items() if k not in obsolete
+        }
+        if verbose:
+            print(
+                f"Dropped {len(obsolete)} obsolete query_head.class_head.* key(s) from "
+                f"{checkpoint_path} -- the per-frame classifier was replaced by "
+                f"track_class_head (see query_head.py's \"OBJECTNESS, NOT "
+                f"RECONSTRUCTABILITY\"). The box branch warm-starts normally.",
+                flush=True,
+            )
+
     if discard_class_head:
-        checkpoint = dict(checkpoint)
-        discarded = [k for k in checkpoint["model"] if k.startswith("query_head.class_head.")]
+        discarded = [k for k in checkpoint["model"] if k.startswith("track_class_head.")]
         checkpoint["model"] = {
             k: v for k, v in checkpoint["model"].items() if k not in discarded
         }
         if verbose:
             print(
-                f"discard_class_head: dropped {len(discarded)} query_head.class_head.* key(s) "
-                f"from the checkpoint -- class_head will use its fresh random init instead.",
+                f"discard_class_head: dropped {len(discarded)} track_class_head.* key(s) "
+                f"from the checkpoint -- it will use its fresh random init instead.",
                 flush=True,
             )
+
+    # track_class_head is ALWAYS allowed to be missing: a pre-redesign
+    # checkpoint has no such keys, and phase 2 trains it from scratch
+    # anyway, so a missing head here is the expected case rather than a
+    # corrupted-checkpoint signal.
     _load_compatible_model_state(
         model, checkpoint, checkpoint_path,
-        extra_allowed_missing_prefixes=("query_head.class_head.",) if discard_class_head else (),
+        extra_allowed_missing_prefixes=("track_class_head.",),
     )
     if verbose:
         print(
@@ -927,19 +994,20 @@ def parse_args() -> argparse.Namespace:
         help="Number of optimizer steps in --finetune-checkpoint mode.")
     parser.add_argument("--finetune-lr", type=float, default=CONFIG.optim.finetune_lr,
         help="Peak LR for the fresh optimizer/schedule in --finetune-checkpoint mode.")
-    parser.add_argument("--freeze-mask-branch", action="store_true",
-        help="Freeze everything upstream of class_head (q/query_updater/blocks/box_head), "
-             "leaving only class_head trainable -- for a class-head-only fine-tune stage on top "
-             "of an already-converged box branch. Typically combined with --finetune-checkpoint.")
+    parser.add_argument("--freeze-box-branch", action="store_true",
+        help="PHASE 2: freeze the entire box branch (q/query_updater/blocks/projection/"
+             "box_head), leaving only track_class_head trainable, and switch the loss set to "
+             "[\"track_class\"] alone. For training the clip-level reconstructability head on "
+             "top of an already-converged box branch (see track_class_head.py). Typically "
+             "combined with --finetune-checkpoint. Without this flag, training runs PHASE 1 "
+             "(box regression + per-frame objectness).")
     parser.add_argument("--discard-class-head", action="store_true",
-        help="Drop class_head's warm-started weights from --finetune-checkpoint, so it uses a "
-             "fresh random init instead while every other submodule (box_head/blocks/q/"
-             "query_updater) still warm-starts normally. For a Stage 2 fine-tune where Stage 1's "
-             "class_head learned a decision boundary from a broader/mismatched source "
-             "distribution, this lets class_head learn its decision boundary ONLY from Stage 2 "
-             "data, while the box branch still benefits from further Stage 2 training. Requires "
-             "--finetune-checkpoint; mutually exclusive with --freeze-mask-branch (contradictory "
-             "-- see train()'s validation for why).")
+        help="Drop track_class_head's warm-started weights from --finetune-checkpoint so it "
+             "starts from fresh random init, while every other submodule still warm-starts "
+             "normally. Only meaningful when the checkpoint ALREADY contains a trained "
+             "track_class_head whose decision boundary you want to discard -- a pre-redesign "
+             "checkpoint has no such keys, so this is a no-op for it. Requires "
+             "--finetune-checkpoint.")
     parser.add_argument("--num-frames", type=int, default=CONFIG.data.num_frames)
     parser.add_argument("--image-resolution", type=int, default=CONFIG.data.image_resolution)
     parser.add_argument("--patch-size", type=int, default=CONFIG.model.patch_size)
@@ -973,7 +1041,7 @@ def main() -> None:
         finetune_checkpoint=args.finetune_checkpoint,
         finetune_iters=args.finetune_iters,
         finetune_lr=args.finetune_lr,
-        freeze_mask_branch=args.freeze_mask_branch,
+        freeze_box_branch=args.freeze_box_branch,
         discard_class_head=args.discard_class_head,
     )
 

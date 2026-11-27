@@ -48,114 +48,60 @@ the annealing curriculum's need for intermediate blocks to have their own
 loss signal; with masked attention gone there's no structural reason to
 keep it -- only the FINAL L2 block's query output feeds box_head).
 
-CLASS_HEAD -- CONDITIONED ON BOX STATS, NOT FREE-FLOATING
+OBJECTNESS, NOT RECONSTRUCTABILITY -- THE PER-FRAME CLASS_HEAD IS GONE
 -----------------------------------------------------------------------
-An earlier version of this model had NO classifier at all, and a still-
-earlier free-floating classifier (`class_logit = Linear(query_embedding)`)
-reproducibly collapsed to predicting no-object for every query regardless
-of input under heavy class imbalance (eos_coef sweeps, LogitNorm, focal
-loss, dedicated weight_decay all tried and failed -- see criterion.py's
-"NO CLASSIFICATION LOSS" section for the full mask-era history). The fix
-that worked was conditioning the classifier on stats derived from a
-branch that trains reliably on its own (so the classifier can't collapse
-to a constant without contradicting a signal it can't ignore) -- ported
-here to box regression: `class_logit = MLP(concat(query_embedding,
-box_stats))`, where box_stats includes objectness_logit.sigmoid() (a
-learned confidence scalar, box_head's own 5th output, trained by the SAME
-empty-query BCE pressure loss_class already provides) plus derived box
-geometry (area, aspect ratio) -- see `box_stats_for_classifier` and
-`predict_class_logits`. This is an UNVALIDATED port of a fix that was only
-ever confirmed to work for mask-derived stats specifically (mask
-confidence has a natural, sigmoid-bounded "how sure am I" reading a raw
-box regression output doesn't share on its own) -- objectness_logit is
-included precisely to give the classifier a comparably well-behaved
-confidence signal to lean on instead of raw box coordinates alone. If
-classifier collapse resurfaces under box regression, this conditioning
-design is the first place to revisit.
+This head used to carry a per-frame `class_head` answering "is this query
+a reconstructable object?" once per query PER FRAME. That has been removed
+and replaced by two separate, better-posed signals:
+
+  1. `objectness_logit` (box_head's own 5th output, supervised directly by
+     criterion.py's loss_objectness): a PER-FRAME, PER-QUERY "is there a
+     real object in this query slot in this frame?" This is a presence/
+     occupancy question a single frame genuinely can answer, and it is
+     what suppresses empty query slots inside an inference window (see
+     postprocess.py) -- a job that must happen BEFORE tracks exist.
+
+  2. `TrackClassHead` (query_tracker/track_class_head.py): a CLIP-LEVEL
+     "is this whole track reconstructable?", scored once per assembled
+     track from its full box trajectory. See that module's docstring for
+     why reconstructability is not a per-frame question at all -- the
+     annotation pipeline watches an object across a whole clip and emits
+     ONE verdict, and the old per-frame formulation's T independent
+     answers were then collapsed by a fixed, unlearned `.mean(dim=0)`.
+
+The earlier free-floating classifier (`class_logit =
+Linear(query_embedding)`) reproducibly collapsed to constant no-object
+under heavy class imbalance (eos_coef sweeps, LogitNorm, focal loss,
+dedicated weight_decay all tried and failed -- see criterion.py's "NO
+CLASSIFICATION LOSS" for that history), and the stats-conditioned
+replacement was a fix for that specific failure. Both are now obsolete,
+and the imbalance that caused the collapse is structurally reduced rather
+than merely reweighted: objectness answers an easy, well-posed per-frame
+question, while the hard reconstructability question moved to a
+near-balanced per-TRACK problem (measured 3753 accepted : 3301 rejected --
+see track_class_head.py's "WHY SO SMALL").
 """
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 from query_tracker.config import CONFIG
 from query_tracker.layers import build_l2_blocks
 
 
-def box_stats_for_classifier(box_logits: torch.Tensor) -> torch.Tensor:
-    """box_logits: (..., num_queries, 5) -- (cx, cy, w, h, objectness_logit)
-    per query, box_head's raw output (any number of leading batch/time
-    dims). Returns (..., num_queries, 3): per-query [objectness,
-    box_area, aspect_ratio], the classifier's box-derived input features
-    (see module docstring, "CLASS_HEAD -- CONDITIONED ON BOX STATS").
+def objectness_logits_from_boxes(box_logits: torch.Tensor) -> torch.Tensor:
+    """box_logits: (..., num_queries, 5) -- (cx, cy, w, h,
+    objectness_logit). Returns (..., num_queries): just the raw
+    objectness_logit slice.
 
-    - objectness: box_head's own learned confidence scalar, sigmoid'd to
-      [0,1] -- the primary signal, trained by the SAME empty-query BCE
-      pressure loss_class already applies (see criterion.py's loss_labels),
-      so it's a genuinely learned "how sure am I this is a real object"
-      reading, not a derived geometry statistic. This is the box-regression
-      analogue of mask_confidence_score in the mask-era design: a signal
-      the box branch already trains reliably that the classifier can lean
-      on without independently re-solving the same imbalanced problem.
-    - box_area: w * h (both already in normalized [0,1] coordinates, so
-      this is bounded [0,1] by construction, matching the mask-era
-      fg_pixel_fraction's resolution-independent, pre-bounded convention).
-    - aspect_ratio: w / (h + eps), NOT bounded to [0,1] -- unlike the other
-      two features, deliberately left unnormalized since an object's
-      plausible aspect ratio has no natural upper bound the way a fraction
-      does; the classifier's own stats_proj Linear layer can learn to scale
-      it appropriately.
-    """
-    cx, cy, w, h, objectness_logit = box_logits.unbind(dim=-1)
-    objectness = objectness_logit.sigmoid()
-    box_area = (w * h).clamp(min=0.0, max=1.0)
-    aspect_ratio = w / (h.abs() + 1e-6)
-    return torch.stack([objectness, box_area, aspect_ratio], dim=-1)
-
-
-class StatsConditionedClassHead(nn.Module):
-    """Two-branch classifier that keeps box stats numerically relevant.
-
-    Query embedding (1024-d) and box stats (3-d) are projected in separate
-    branches before fusion, preventing the tiny 3-d stats signal from being
-    drowned out by the high-dimensional query stream at initialization --
-    ported from the mask-era design (see module docstring), which confirmed
-    via a real training run that box/mask stats need this separate-branch
-    treatment: a naive single-branch concat let the high-dimensional query
-    stream numerically dominate a handful of well-behaved scalar features
-    at initialization.
-
-    box_stats is NOT normalized before stats_proj -- an nn.LayerNorm(3) was
-    tried in the mask-era design and was actively harmful there: LayerNorm
-    normalizes ACROSS the last dim, i.e. across each query's OWN stats
-    relative to each OTHER, which subtracts out exactly the absolute-
-    magnitude signal that matters (a genuinely-empty query's stats should
-    be UNIFORMLY low, a real detection's UNIFORMLY high -- LayerNorm
-    z-scores each triplet against its own mean/variance, so both cases can
-    end up looking similarly "normalized" despite wildly different absolute
-    confidence). box_stats' objectness/box_area components are bounded
-    [0,1] by construction, so (as in the mask-era design) no normalization
-    is applied before stats_proj.
-    """
-
-    def __init__(self, query_dim: int, hidden_dim: int, stats_dim: int = 3, stats_hidden_dim: int = 64) -> None:
-        super().__init__()
-        self.query_norm = nn.LayerNorm(query_dim, eps=1e-6)
-        self.query_proj = nn.Linear(query_dim, hidden_dim, bias=True)
-
-        self.stats_proj = nn.Linear(stats_dim, stats_hidden_dim, bias=True)
-
-        self.fuse = nn.Sequential(
-            nn.Linear(hidden_dim + stats_hidden_dim, hidden_dim, bias=True),
-            nn.GELU(),
-            nn.Linear(hidden_dim, 1, bias=True),
-        )
-
-    def forward(self, queries: torch.Tensor, box_stats: torch.Tensor) -> torch.Tensor:
-        query_features = F.gelu(self.query_proj(self.query_norm(queries)))
-        stats_features = F.gelu(self.stats_proj(box_stats))
-        fused = torch.cat([query_features, stats_features], dim=-1)
-        return self.fuse(fused).squeeze(-1)
+    Kept as a named accessor rather than an inline `[..., 4]` at every call
+    site so the box_logits layout is documented in exactly one place -- the
+    5th channel's meaning (per-frame "is a real object in this query slot")
+    is load-bearing for postprocess.py's window-level filtering and for
+    criterion.py's loss_objectness, and a silent index change here would
+    break both in ways that look like a training problem rather than a
+    layout bug."""
+    return box_logits[..., 4]
 
 
 class QueryHead(nn.Module):
@@ -216,14 +162,11 @@ class QueryHead(nn.Module):
             nn.Linear(query_dim, 5, bias=True),
         )
 
-        # See module docstring, "CLASS_HEAD -- CONDITIONED ON BOX STATS".
-        # Separate normalized query/stats branches ensure the 3 box-derived
-        # stats remain load-bearing rather than being numerically drowned
-        # out by the 1024-d query embedding at initialization.
-        self.class_head = StatsConditionedClassHead(
-            query_dim=query_dim,
-            hidden_dim=CONFIG.model.classifier_hidden_dim,
-        )
+        # No class_head here any more -- per-frame "is this reconstructable"
+        # was a question no single frame could answer (see module docstring,
+        # "OBJECTNESS, NOT RECONSTRUCTABILITY"). Per-frame occupancy is
+        # box_head's objectness_logit; clip-level reconstructability is
+        # track_class_head.TrackClassHead, scored after track assembly.
 
     def fuse_queries(self, prev_output_queries: torch.Tensor | None, batch_size: int) -> torch.Tensor:
         """Q_t^F = Linear(Q_{t-1}^S) + Q^lrn. At t=0 (prev_output_queries is
@@ -264,16 +207,6 @@ class QueryHead(nn.Module):
         box_head output."""
         return self.box_head(queries)
 
-    def predict_class_logits(self, queries: torch.Tensor, box_logits: torch.Tensor) -> torch.Tensor:
-        """queries: (B, num_queries, query_dim). box_logits: (B,
-        num_queries, 5) -- the SAME box logits this classifier's stats are
-        computed from. Returns (B, num_queries) class logits (single value
-        per query -- binary real-object-vs-no-object, see module docstring
-        "CLASS_HEAD -- CONDITIONED ON BOX STATS" and __init__'s
-        self.class_head)."""
-        box_stats = box_stats_for_classifier(box_logits).to(queries)  # (B, num_queries, 3)
-        return self.class_head(queries, box_stats)  # (B, num_queries)
-
     def forward_frame(
         self,
         patch_tokens: torch.Tensor,
@@ -290,9 +223,10 @@ class QueryHead(nn.Module):
 
         Returns:
             dict with "box_logits" (B, num_queries, 5) -- (cx, cy, w, h,
-            objectness_logit), "class_logits" (B, num_queries) -- see
-            predict_class_logits, and "output_queries" (B, num_queries,
-            query_dim) to feed into the next frame.
+            objectness_logit) -- and "output_queries" (B, num_queries,
+            query_dim) to feed into the next frame. No per-frame class
+            logits: see module docstring, "OBJECTNESS, NOT
+            RECONSTRUCTABILITY".
         """
         batch_size = patch_tokens.shape[0]
         fused_queries = self.fuse_queries(prev_output_queries, batch_size)
@@ -300,11 +234,9 @@ class QueryHead(nn.Module):
         output_queries = self.run_l2_blocks(fused_queries, patch_tokens)
 
         box_logits = self.predict_box_logits(output_queries)
-        class_logits = self.predict_class_logits(output_queries, box_logits)
 
         return {
             "box_logits": box_logits,
-            "class_logits": class_logits,
             "output_queries": output_queries,
         }
 
@@ -345,29 +277,48 @@ class QueryHead(nn.Module):
                 would run the recurrence far outside its trained regime).
 
         Returns:
-            dict with "box_logits" (B, T, num_queries, 5) and "class_logits"
-            (B, T, num_queries), both stacked over frames in temporal order,
-            and "output_queries" (B, num_queries, query_dim) -- this clip's
-            FINAL frame's output_queries, for a caller to pass as the NEXT
-            call's initial_output_queries (windowed inference; see that
-            arg's docstring above).
+            dict with "box_logits" (B, T, num_queries, 5) stacked over
+            frames in temporal order, "output_queries_per_frame"
+            (B, T, num_queries, query_dim) -- every frame's query embedding,
+            the model's only appearance signal -- and "output_queries"
+            (B, num_queries,
+            query_dim) -- this clip's FINAL frame's output_queries, for a
+            caller to pass as the NEXT call's initial_output_queries
+            (windowed inference; see that arg's docstring above).
+
+            No "class_logits": per-frame reconstructability classification
+            was removed (see module docstring, "OBJECTNESS, NOT
+            RECONSTRUCTABILITY"). Per-frame occupancy lives in
+            box_logits[..., 4] (see objectness_logits_from_boxes);
+            clip-level reconstructability is scored separately by
+            track_class_head.TrackClassHead after track assembly.
         """
         del patch_h, patch_w  # unused, see docstring
         batch_size, num_frames, _, _ = patch_tokens.shape
         projected = self.projection(patch_tokens)  # (B, T, N, query_dim)
 
         box_logits_per_frame = []
-        class_logits_per_frame = []
+        output_queries_per_frame = []
         prev_output_queries = initial_output_queries
         for t in range(num_frames):
             frame_out = self.forward_frame(projected[:, t], prev_output_queries)
             box_logits_per_frame.append(frame_out["box_logits"])
-            class_logits_per_frame.append(frame_out["class_logits"])
+            output_queries_per_frame.append(frame_out["output_queries"])
             prev_output_queries = frame_out["output_queries"]
 
         return {
             "box_logits": torch.stack(box_logits_per_frame, dim=1),
-            "class_logits": torch.stack(class_logits_per_frame, dim=1),
+            # EVERY frame's query embedding, not just the last. These carry
+            # the only APPEARANCE information in the model -- what the object
+            # actually is, its texture/material -- which a 4-number box
+            # cannot express. Reconstructability failure modes like glass,
+            # thin wire-like structure or featureless surfaces are invisible
+            # in a box trajectory but present here, so utils/
+            # build_track_cache.py projects these down and feeds them to
+            # TrackClassHead (see track_class_head.py's APPEARANCE section).
+            # Previously discarded: the loop overwrote prev_output_queries
+            # and only the final frame's survived.
+            "output_queries_per_frame": torch.stack(output_queries_per_frame, dim=1),
             "output_queries": prev_output_queries,
         }
 

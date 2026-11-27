@@ -45,7 +45,7 @@ CATEGORY_REJECTED objects get full box/mask annotation entries exactly like
 CATEGORY_RECONSTRUCTABLE ones (same segmentations/areas/bboxes derivation
 from the RLE tracking data) -- only category_id differs. See
 ytvis_dataloader.py for how category_id maps to the per-instance
-classification label consumed by criterion.py's loss_labels.
+classification label consumed by criterion.py's loss_track_class.
 
 Pose data (images.npz) -- OPTIONAL, NOT required to include a video:
   - "data":  (N, 4, 4) float32 — camera transform matrix per pose frame
@@ -149,6 +149,8 @@ def process_video(
     poses_root: Path,
     video_id: int,
     ann_id: int,
+    source_tag: str = "unknown",
+    trust_rle: bool = False,
 ) -> tuple[dict | None, list[dict], int]:
     """Process one video. Returns (video_entry, annotation_entries, next_ann_id)."""
     frames_dir = frames_root / seq_name
@@ -214,7 +216,7 @@ def process_video(
 
     for obj_idx, obj_name in enumerate(object_names):
         row = objects_jsonl_rows.get((batch_id, seq_name, obj_idx))
-        category_id = object_category(row)
+        category_id = object_category(row, trust_rle=trust_rle)
         if category_id is None:
             n_skipped += 1
             continue
@@ -241,10 +243,46 @@ def process_video(
             "id": ann_id,
             "video_id": video_id,
             "category_id": category_id,
+            # JOIN KEYS. Without these, an annotation cannot be traced back
+            # to the pipeline row it came from, and any label other than
+            # category_id becomes unreachable without a full cache rebuild.
+            #
+            # Measured the hard way: build_track_cache.py records
+            # matched_gt as a POSITIONAL index into this video's annotation
+            # list, and the loop above SKIPS objects whose object_category()
+            # is None (missing row, invalid mask, multi-instance,
+            # non-terminal stage). So list position != obj_idx, the offset
+            # is not recoverable by counting, and nothing else here carried
+            # obj_idx or the video's own name. That made relabelling an
+            # existing cache for a different target impossible.
+            #
+            # (batch_id, video, obj_idx) is exactly the key
+            # objects_jsonl.load_objects_jsonl() builds and the key the
+            # joined pipeline table uses as (batch_id, video, obj_id) --
+            # obj_id IS the positional obj_idx. The TARGET itself is
+            # deliberately not stored: it lives in the joined table, not in
+            # objects.jsonl, and copying it here would tie annotation
+            # building to one particular label.
+            "obj_idx": obj_idx,
+            "video_name": seq_name,
+            "batch_id": batch_id,
+            # PROVENANCE. category_id collapses every rejection into one
+            # bit, which measurement showed is lossy in a way that matters:
+            # two pipelines feeding this repo reject through DIFFERENT
+            # mechanisms (Nymeria 86% judge_rejected / 14% gated_out_step6;
+            # the synthetic benchmark 10% / 90%), and their accept rates
+            # differ 2.3x (65.2% vs 27.9%). Pooling them trains the head on
+            # a target that partly encodes WHICH PIPELINE produced the row
+            # -- information no box/appearance/depth feature can reveal.
+            # Keeping the originating stage and source here lets a trainer
+            # select a coherent label (e.g. judge_accepted vs
+            # judge_rejected only) instead of the union.
+            "stage_reached": (row or {}).get("stage_reached"),
+            "source": source_tag,
+            "iscrowd": 0,
             "segmentations": segmentations,
             "areas": areas,
             "bboxes": bboxes,
-            "iscrowd": 0,
         })
         ann_id += 1
 
@@ -261,7 +299,9 @@ def build_annotations(
     root: Path, output_path: Path, objects_jsonl_rows: dict[tuple[str, str, int], dict],
     frames_root: Path | None = None,
     frames_subpath: str | None = None,
+    trust_rle: bool = False,
     external_poses: Path | None = None,
+    source_tag: str = "unknown",
 ) -> None:
     """Exactly one of frames_root/frames_subpath must be set (see main()'s
     argparse for the mutual-exclusivity check -- not re-validated here).
@@ -330,6 +370,7 @@ def build_annotations(
             video_entry, ann_entries, ann_id = process_video(
                 seq_name, batch_frames_root, tracking_root,
                 batch_id, objects_jsonl_rows, poses_root, video_id, ann_id,
+                source_tag, trust_rle,
             )
             if video_entry is None:
                 video_id -= 1
@@ -376,12 +417,36 @@ def main() -> None:
              "with --frames-root.",
     )
     parser.add_argument(
+        "--source-tag", default=None,
+        help="Short name for the pipeline that produced this root (e.g. \"nymeria\", "
+             "\"synth\"), recorded on every annotation as \"source\". Needed because two "
+             "pipelines' outputs get merged and they apply DIFFERENT accept standards -- "
+             "measured 65.2%% vs 27.9%% accept rate, and inverted rejection mechanisms. "
+             "Without it, a merged dataset cannot be split back into coherent populations. "
+             "Defaults to the root directory's name.",
+    )
+    parser.add_argument(
         "--poses", default=None,
         help="External pose folder with structure <poses>/<video_id>/pose/images.npz. "
              "If given, overrides per-batch vipe_poses/.",
     )
+    parser.add_argument(
+        "--trust-rle", action="store_true",
+        help="Treat any object with an rle_json path as having a mask, "
+             "ignoring segmentation.frames_with_mask. Use when objects.jsonl "
+             "does not record that field: without this, EVERY rejected-stage "
+             "object is excluded (measured: 9166 rows, 0 with "
+             "frames_with_mask, so 1786 rejected rows were dropped -- ~1226 "
+             "of which carry a continuous regression target). Emptiness is "
+             "still detected from the decoded masks, so a genuinely empty "
+             "track yields all-None segmentations rather than a fake box. "
+             "Leave OFF when the field is present and trustworthy.",
+    )
     args = parser.parse_args()
 
+    if args.trust_rle:
+        print("--trust-rle: accepting any object with an rle_json path, "
+              "regardless of segmentation.frames_with_mask")
     if (args.frames_root is None) == (args.frames_subpath is None):
         parser.error("Exactly one of --frames-root or --frames-subpath must be set.")
 
@@ -393,6 +458,8 @@ def main() -> None:
         frames_root=Path(args.frames_root) if args.frames_root else None,
         frames_subpath=args.frames_subpath,
         external_poses=external_poses,
+        source_tag=args.source_tag or Path(args.root).resolve().name,
+        trust_rle=args.trust_rle,
     )
 
 

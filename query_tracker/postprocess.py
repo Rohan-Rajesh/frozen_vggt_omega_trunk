@@ -1,21 +1,44 @@
 """
-Inference-time postprocessing: QueryHead's per-query box logits + class
-logits -> scored per-instance video detections, for eval (AP/IoU) or
-visualization. Not used during training -- VideoSetCriterion/
-ConsistentHungarianMatcher operate on the raw per-query logits directly.
+Inference-time postprocessing: QueryHead's per-query box logits -> scored
+per-instance video detections, for eval (AP/IoU) or visualization. Not used
+during training -- VideoSetCriterion/ConsistentHungarianMatcher operate on
+the raw per-query logits directly.
 
-CLASSIFIER SCORING (classifier_scores below) -- see query_head.py's and
-criterion.py's module docstrings for the full history: an earlier version
-of this model had NO classifier (keep/discard derived purely from mask
+WHAT THIS MODULE DOES AND DOES NOT DECIDE
+-----------------------------------------------------------------------
+This module answers "is there a real object in this query slot, in this
+window?" -- an OCCUPANCY question -- and NOT "is this object
+reconstructable?". Those were the same decision until the per-frame
+class_head was removed (see query_head.py's module docstring, "OBJECTNESS,
+NOT RECONSTRUCTABILITY"); they are now deliberately separate, because they
+happen at different times and over different spans:
+
+  - Occupancy (here): gated by `objectness_scores` -- box_head's own
+    objectness_logit, sigmoid'd and averaged over the window's frames,
+    thresholded by keep_threshold. This MUST happen per-window, before
+    tracks exist, because windowed inference (utils/visualize.py's
+    _run_windowed_inference) runs 5-frame windows independently and only
+    assembles tracks afterward -- there is no track to reason about yet.
+
+  - Reconstructability (NOT here): scored once per ASSEMBLED track by
+    track_class_head.TrackClassHead, after all windows are matched into
+    full-video tracks. A whole-track classifier structurally cannot run
+    inside a window.
+
+So a detection surviving this module is a CANDIDATE object, not an
+accepted one. Callers that need the reconstructability verdict must run
+TrackClassHead on the assembled tracks themselves (see
+utils/visualize.py's _run_windowed_inference, which does exactly this and
+returns per-track scores alongside the boxes).
+
+Historical note, since the naming changed: an earlier version of this
+model had NO classifier at all (keep/discard derived purely from mask
 confidence, SOLOv2/YOLACT-style), after an even earlier learned classifier
-collapsed to predicting no-object unconditionally. Mask-only scoring turned
-out to have its own failure mode -- no notion of object identity, so the
-model learned to produce confident, sharp, WRONG blobs freely. A classifier
-was reintroduced, scoped specifically to avoid the original collapse
-(conditioned on box stats it can't contradict without fighting a reliably-
-trained signal -- see query_head.py's predict_class_logits) and now DRIVES
-the keep/discard decision: `classifier_scores` (QueryHead.class_head's
-sigmoid output) is what `keep_threshold` gates on.
+collapsed to predicting no-object unconditionally; a stats-conditioned
+per-frame classifier was then reintroduced to drive keep/discard. Both are
+gone. `objectness_scores` replaces that classifier's role here, and is now
+supervised directly (criterion.py's loss_objectness) rather than trained
+only indirectly as a conditioning input.
 
 BOX NMS (box_nms below)
 -----------------------------------------------------------------------
@@ -45,20 +68,27 @@ box-area units.
 import torch
 
 
-def classifier_scores(class_logits: torch.Tensor) -> torch.Tensor:
-    """Per-query keep score: QueryHead.class_head's sigmoid output, averaged
-    over all T frames (a query stays matched/unmatched for a whole clip, see
-    consistent_matcher.py, so its T per-frame class_logits should already
-    agree closely -- averaging just smooths any residual per-frame noise).
-    This is what keep_threshold gates on in postprocess_query_predictions.
+def objectness_scores(box_logits: torch.Tensor) -> torch.Tensor:
+    """Per-query OCCUPANCY score: box_head's objectness_logit, sigmoid'd and
+    averaged over the window's T frames. This is what keep_threshold gates
+    on in postprocess_query_predictions.
+
+    Averaging over frames is appropriate here (unlike for
+    reconstructability, where a plain mean was exactly the problem -- see
+    track_class_head.py's module docstring) because occupancy genuinely IS
+    a per-frame property that each frame can answer on its own, and a query
+    stays matched/unmatched for a whole window (see consistent_matcher.py),
+    so its T per-frame objectness values should already agree closely --
+    the mean just smooths residual per-frame noise rather than trying to
+    synthesize a judgment no individual frame contained.
 
     Args:
-        class_logits: (T, num_queries).
+        box_logits: (T, num_queries, 5) -- (cx, cy, w, h, objectness_logit).
 
     Returns:
         (num_queries,) float in [0, 1].
     """
-    return class_logits.sigmoid().mean(dim=0)
+    return box_logits[..., 4].sigmoid().mean(dim=0)
 
 
 def box_nms(boxes: torch.Tensor, scores: torch.Tensor, iou_threshold: float = 0.5) -> torch.Tensor:
@@ -122,21 +152,23 @@ def box_nms(boxes: torch.Tensor, scores: torch.Tensor, iou_threshold: float = 0.
 
 def postprocess_query_predictions(
     box_logits: torch.Tensor,
-    class_logits: torch.Tensor,
     keep_threshold: float = 0.5,
     category_id: int = 1,
     nms_iou_threshold: float | None = 0.5,
     min_box_area: float = 0.0,
 ) -> dict[str, torch.Tensor]:
-    """
+    """Select CANDIDATE objects from one window's query predictions.
+
+    See module docstring: the detections returned here passed an OCCUPANCY
+    check only. Reconstructability is decided later, per assembled track,
+    by track_class_head.TrackClassHead.
+
     Args:
         box_logits: (T, num_queries, 5) -- (cx, cy, w, h, objectness_logit)
-            per query.
-        class_logits: (T, num_queries) -- QueryHead.class_head's raw output
-            (see module docstring, "CLASSIFIER SCORING"). Drives the
-            keep/discard decision via classifier_scores.
-        keep_threshold: a query is kept as a detection if its classifier
-            score (see classifier_scores) exceeds this.
+            per query. objectness_logit drives the keep/discard decision
+            here via objectness_scores.
+        keep_threshold: a query is kept as a candidate detection if its
+            objectness score (see objectness_scores) exceeds this.
         category_id: the "labels" value assigned to every kept detection.
             MUST match the `category_id` field actually used in the
             dataset's annotations.json ("categories"/each annotation's
@@ -163,10 +195,10 @@ def postprocess_query_predictions(
             filtering entirely.
 
     Returns:
-        dict with, for the KEPT queries only (classifier_scores >
+        dict with, for the KEPT queries only (objectness_scores >
         keep_threshold, then NMS-suppressed if nms_iou_threshold is not
         None), ordered by descending score:
-          "scores": (num_kept,) float, that query's classifier score.
+          "scores": (num_kept,) float, that query's objectness score.
           "labels": (num_kept,) int64, always `category_id` -- this model
               has no learned class taxonomy (see module docstring), but the
               output value must still match the dataset's real category_id
@@ -181,14 +213,14 @@ def postprocess_query_predictions(
 
     num_frames, num_queries = box_logits.shape[:2]
 
-    scores = classifier_scores(class_logits)  # (Q,)
+    scores = objectness_scores(box_logits)  # (Q,)
     keep = scores > keep_threshold
 
     if not keep.any():
         # Diagnostic for the "zero detections -> nan AP" case: distinguishes
-        # "model just isn't confident yet" (max classifier score well below
+        # "model just isn't confident yet" (max objectness score well below
         # keep_threshold, expected early in training) from "something is
-        # structurally wrong" (max classifier score near 1.0 but still not
+        # structurally wrong" (max objectness score near 1.0 but still not
         # kept, which shouldn't be possible unless keep_threshold/scoring
         # bookkeeping is off somewhere).
         max_class_score = scores.max().item() if scores.numel() else float("nan")

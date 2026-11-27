@@ -115,6 +115,10 @@ def main():
         "--nms-iou-threshold", type=float, default=CONFIG.eval.nms_iou_threshold,
         help="Same as visualize.py's flag of the same name -- pass a negative value to disable NMS.",
     )
+    parser.add_argument("--track-class-threshold", type=float, default=None,
+        help="Threshold on per-track RECONSTRUCTABILITY (TrackClassHead). Default None = "
+             "no filtering. Separate from --keep-threshold, which gates per-window "
+             "objectness -- see visualize.py's _run_windowed_inference.")
     parser.add_argument("--min-box-area", type=float, default=CONFIG.eval.min_box_area)
     parser.add_argument(
         "--temporal-current-weight", type=float, default=0.7,
@@ -168,6 +172,7 @@ def main():
             keep_threshold=args.keep_threshold,
             nms_iou_threshold=nms_iou_threshold,
             min_box_area=args.min_box_area,
+            track_class_threshold=args.track_class_threshold,
             track_match_iou=args.track_match_iou,
             query_slot_bonus=args.query_slot_bonus,
             query_slot_min_iou=args.query_slot_min_iou,

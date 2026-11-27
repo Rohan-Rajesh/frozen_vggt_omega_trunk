@@ -1,0 +1,166 @@
+[Tue Nov  3 19:56:04 PST 2026] shard 7/16 starting on g3086
+NVIDIA A100 80GB PCIe, 81920 MiB
+[Tue Nov  3 19:56:04 PST 2026] attempt 1/5
+shard 7/16: 154 video(s) assigned
+DenseHead loaded for depth-confidence features
+[1/154] video_7: 54 tracks -> 2 cached (0 pos, 2 neg, 0 unmatched), 2 GT
+[2/154] video_23: 16 tracks -> 4 cached (3 pos, 1 neg, 0 unmatched), 5 GT
+[3/154] video_39: 28 tracks -> 1 cached (0 pos, 1 neg, 0 unmatched), 2 GT
+[4/154] video_55: 23 tracks -> 1 cached (0 pos, 1 neg, 0 unmatched), 2 GT
+[5/154] video_71: 27 tracks -> 3 cached (1 pos, 2 neg, 0 unmatched), 3 GT
+[6/154] video_87: 29 tracks -> 5 cached (2 pos, 3 neg, 0 unmatched), 7 GT
+[7/154] video_103: 39 tracks -> 4 cached (3 pos, 1 neg, 0 unmatched), 5 GT
+[8/154] video_119: 29 tracks -> 2 cached (1 pos, 1 neg, 0 unmatched), 4 GT
+[9/154] video_135: 25 tracks -> 2 cached (1 pos, 1 neg, 0 unmatched), 3 GT
+[10/154] video_151: 27 tracks -> 2 cached (0 pos, 2 neg, 0 unmatched), 3 GT
+[11/154] video_167: 21 tracks -> 2 cached (1 pos, 1 neg, 0 unmatched), 5 GT
+[12/154] video_183: 33 tracks, none labelled
+[13/154] video_199: 20 tracks -> 2 cached (0 pos, 2 neg, 0 unmatched), 3 GT
+[14/154] video_215: 28 tracks -> 1 cached (0 pos, 1 neg, 0 unmatched), 1 GT
+[15/154] video_231: 5 tracks, none labelled
+[16/154] video_247: 8 tracks, none labelled
+[17/154] video_263: 56 tracks, none labelled
+[18/154] video_279: 27 tracks -> 3 cached (2 pos, 1 neg, 0 unmatched), 4 GT
+[19/154] video_295: 29 tracks, none labelled
+[20/154] video_311: 2 tracks, none labelled
+[21/154] video_327: 23 tracks, none labelled
+[22/154] video_343: 22 tracks, none labelled
+[23/154] video_359: 36 tracks -> 2 cached (0 pos, 2 neg, 0 unmatched), 2 GT
+[24/154] video_375: 34 tracks -> 2 cached (0 pos, 2 neg, 0 unmatched), 3 GT
+[25/154] video_391: 30 tracks -> 6 cached (0 pos, 6 neg, 0 unmatched), 7 GT
+[26/154] video_407: 18 tracks -> 1 cached (1 pos, 0 neg, 0 unmatched), 2 GT
+[27/154] video_423: 24 tracks -> 2 cached (2 pos, 0 neg, 0 unmatched), 2 GT
+[28/154] video_439: 30 tracks -> 6 cached (2 pos, 4 neg, 0 unmatched), 9 GT
+[29/154] video_455: 8 tracks -> 1 cached (0 pos, 1 neg, 0 unmatched), 3 GT
+[30/154] video_471: 11 tracks -> 2 cached (0 pos, 2 neg, 0 unmatched), 2 GT
+[31/154] video_487: 17 tracks -> 1 cached (1 pos, 0 neg, 0 unmatched), 1 GT
+[32/154] video_503: 20 tracks, none labelled
+[33/154] video_519: 10 tracks -> 1 cached (0 pos, 1 neg, 0 unmatched), 1 GT
+[34/154] video_535: 27 tracks -> 3 cached (2 pos, 1 neg, 0 unmatched), 3 GT
+[35/154] video_551: 14 tracks -> 1 cached (0 pos, 1 neg, 0 unmatched), 1 GT
+[36/154] video_567: 21 tracks -> 1 cached (0 pos, 1 neg, 0 unmatched), 2 GT
+[37/154] video_583: 35 tracks -> 1 cached (1 pos, 0 neg, 0 unmatched), 1 GT
+[38/154] video_599: 41 tracks -> 1 cached (0 pos, 1 neg, 0 unmatched), 2 GT
+[39/154] video_615: 7 tracks, none labelled
+[40/154] video_631: 24 tracks -> 3 cached (1 pos, 2 neg, 0 unmatched), 3 GT
+[41/154] video_647: 43 tracks -> 3 cached (0 pos, 3 neg, 0 unmatched), 4 GT
+[42/154] video_663: 45 tracks -> 2 cached (0 pos, 2 neg, 0 unmatched), 2 GT
+[43/154] video_679: 36 tracks -> 1 cached (0 pos, 1 neg, 0 unmatched), 1 GT
+[44/154] video_695: 5 tracks, none labelled
+[45/154] video_711: 22 tracks -> 1 cached (1 pos, 0 neg, 0 unmatched), 2 GT
+[46/154] video_727: 19 tracks, none labelled
+[47/154] video_743: 31 tracks -> 1 cached (0 pos, 1 neg, 0 unmatched), 1 GT
+[48/154] video_759: 16 tracks, none labelled
+[49/154] video_775: 8 tracks -> 1 cached (0 pos, 1 neg, 0 unmatched), 2 GT
+[50/154] video_791: 7 tracks -> 1 cached (1 pos, 0 neg, 0 unmatched), 1 GT
+[51/154] video_807: 31 tracks -> 3 cached (1 pos, 2 neg, 0 unmatched), 4 GT
+[52/154] video_823: 43 tracks -> 1 cached (1 pos, 0 neg, 0 unmatched), 1 GT
+[53/154] video_839: 25 tracks -> 1 cached (1 pos, 0 neg, 0 unmatched), 1 GT
+[54/154] video_855: 25 tracks -> 1 cached (1 pos, 0 neg, 0 unmatched), 2 GT
+[55/154] video_871: 49 tracks -> 2 cached (2 pos, 0 neg, 0 unmatched), 3 GT
+[56/154] video_887: 26 tracks -> 1 cached (0 pos, 1 neg, 0 unmatched), 1 GT
+[57/154] video_903: 35 tracks -> 1 cached (1 pos, 0 neg, 0 unmatched), 1 GT
+[58/154] video_919: 32 tracks -> 1 cached (1 pos, 0 neg, 0 unmatched), 2 GT
+[59/154] video_935: 16 tracks, none labelled
+[60/154] video_951: 33 tracks -> 2 cached (1 pos, 1 neg, 0 unmatched), 2 GT
+[61/154] video_967: 19 tracks -> 1 cached (1 pos, 0 neg, 0 unmatched), 2 GT
+[62/154] video_983: 11 tracks, none labelled
+[63/154] video_999: 21 tracks -> 4 cached (4 pos, 0 neg, 0 unmatched), 4 GT
+[64/154] video_1015: 57 tracks -> 2 cached (1 pos, 1 neg, 0 unmatched), 2 GT
+[65/154] video_1031: 23 tracks -> 5 cached (4 pos, 1 neg, 0 unmatched), 5 GT
+[66/154] video_1047: 11 tracks -> 1 cached (1 pos, 0 neg, 0 unmatched), 1 GT
+[67/154] video_1063: 36 tracks -> 3 cached (2 pos, 1 neg, 0 unmatched), 3 GT
+[68/154] video_1079: 16 tracks -> 2 cached (2 pos, 0 neg, 0 unmatched), 2 GT
+[69/154] video_1095: 4 tracks -> 1 cached (1 pos, 0 neg, 0 unmatched), 1 GT
+[70/154] video_1111: 21 tracks, none labelled
+[71/154] video_1127: 25 tracks, none labelled
+[72/154] video_1143: 4 tracks, none labelled
+[73/154] video_1159: 27 tracks -> 2 cached (1 pos, 1 neg, 0 unmatched), 2 GT
+[74/154] video_1175: 16 tracks -> 2 cached (1 pos, 1 neg, 0 unmatched), 3 GT
+[75/154] video_1191: 35 tracks -> 3 cached (0 pos, 3 neg, 0 unmatched), 3 GT
+[76/154] video_1207: 8 tracks -> 2 cached (1 pos, 1 neg, 0 unmatched), 4 GT
+[77/154] video_1223: 4 tracks, none labelled
+[78/154] video_1239: no tracks
+[79/154] video_1255: 31 tracks, none labelled
+[80/154] video_1271: 26 tracks -> 2 cached (2 pos, 0 neg, 0 unmatched), 4 GT
+[81/154] video_1287: 44 tracks -> 4 cached (2 pos, 2 neg, 0 unmatched), 4 GT
+[82/154] video_1303: 28 tracks -> 3 cached (2 pos, 1 neg, 0 unmatched), 4 GT
+[83/154] video_1319: 27 tracks -> 4 cached (2 pos, 2 neg, 0 unmatched), 5 GT
+[84/154] video_1335: 17 tracks -> 2 cached (0 pos, 2 neg, 0 unmatched), 3 GT
+[85/154] video_1351: 37 tracks -> 5 cached (2 pos, 3 neg, 0 unmatched), 5 GT
+[86/154] video_1367: 21 tracks -> 1 cached (0 pos, 1 neg, 0 unmatched), 2 GT
+[87/154] video_1383: 10 tracks -> 2 cached (1 pos, 1 neg, 0 unmatched), 2 GT
+[88/154] video_1399: 30 tracks -> 4 cached (4 pos, 0 neg, 0 unmatched), 5 GT
+[89/154] video_1415: 36 tracks, none labelled
+[90/154] video_1431: 26 tracks -> 1 cached (0 pos, 1 neg, 0 unmatched), 1 GT
+[91/154] video_1447: 32 tracks -> 3 cached (3 pos, 0 neg, 0 unmatched), 4 GT
+[92/154] video_1463: 26 tracks -> 3 cached (3 pos, 0 neg, 0 unmatched), 3 GT
+[93/154] video_1479: 31 tracks -> 1 cached (1 pos, 0 neg, 0 unmatched), 2 GT
+[94/154] video_1495: 28 tracks -> 3 cached (2 pos, 1 neg, 0 unmatched), 3 GT
+[95/154] video_1511: 15 tracks, none labelled
+[96/154] video_1527: 29 tracks -> 2 cached (2 pos, 0 neg, 0 unmatched), 2 GT
+[97/154] video_1543: 17 tracks -> 2 cached (1 pos, 1 neg, 0 unmatched), 4 GT
+[98/154] video_1559: 53 tracks -> 3 cached (1 pos, 2 neg, 0 unmatched), 3 GT
+[99/154] video_1575: 15 tracks -> 3 cached (3 pos, 0 neg, 0 unmatched), 3 GT
+[100/154] video_1591: 24 tracks -> 3 cached (2 pos, 1 neg, 0 unmatched), 3 GT
+[101/154] video_1607: 28 tracks -> 3 cached (3 pos, 0 neg, 0 unmatched), 4 GT
+[102/154] video_1623: 17 tracks -> 3 cached (1 pos, 2 neg, 0 unmatched), 3 GT
+[103/154] video_1639: 21 tracks -> 1 cached (0 pos, 1 neg, 0 unmatched), 2 GT
+[104/154] video_1655: 24 tracks -> 3 cached (2 pos, 1 neg, 0 unmatched), 3 GT
+[105/154] video_1671: 19 tracks, none labelled
+[106/154] video_1687: 43 tracks -> 2 cached (1 pos, 1 neg, 0 unmatched), 2 GT
+[107/154] video_1703: 11 tracks -> 1 cached (1 pos, 0 neg, 0 unmatched), 2 GT
+[108/154] video_1719: 32 tracks, none labelled
+[109/154] video_1735: 13 tracks -> 1 cached (1 pos, 0 neg, 0 unmatched), 4 GT
+[110/154] video_1751: 50 tracks -> 2 cached (1 pos, 1 neg, 0 unmatched), 2 GT
+[111/154] video_1767: 23 tracks -> 2 cached (1 pos, 1 neg, 0 unmatched), 2 GT
+[112/154] video_1783: 26 tracks -> 3 cached (1 pos, 2 neg, 0 unmatched), 4 GT
+[113/154] video_1799: 37 tracks -> 4 cached (2 pos, 2 neg, 0 unmatched), 4 GT
+[114/154] video_1815: 10 tracks -> 3 cached (2 pos, 1 neg, 0 unmatched), 4 GT
+[115/154] video_1831: 38 tracks -> 2 cached (2 pos, 0 neg, 0 unmatched), 3 GT
+[116/154] video_1847: 21 tracks, none labelled
+[117/154] video_1863: 34 tracks -> 2 cached (2 pos, 0 neg, 0 unmatched), 2 GT
+[118/154] video_1879: 34 tracks -> 1 cached (1 pos, 0 neg, 0 unmatched), 1 GT
+[119/154] video_1895: 20 tracks -> 3 cached (3 pos, 0 neg, 0 unmatched), 3 GT
+[120/154] video_1911: 22 tracks -> 2 cached (2 pos, 0 neg, 0 unmatched), 2 GT
+[121/154] video_1927: 12 tracks -> 1 cached (1 pos, 0 neg, 0 unmatched), 1 GT
+[122/154] video_1943: 17 tracks, none labelled
+[123/154] video_1959: 40 tracks -> 2 cached (2 pos, 0 neg, 0 unmatched), 3 GT
+[124/154] video_1975: 27 tracks -> 1 cached (1 pos, 0 neg, 0 unmatched), 2 GT
+[125/154] video_1991: 18 tracks -> 2 cached (2 pos, 0 neg, 0 unmatched), 2 GT
+[126/154] video_2007: 7 tracks, none labelled
+[127/154] video_2023: 37 tracks -> 3 cached (3 pos, 0 neg, 0 unmatched), 3 GT
+[128/154] video_2039: 12 tracks -> 1 cached (0 pos, 1 neg, 0 unmatched), 4 GT
+[129/154] video_2055: 4 tracks -> 2 cached (1 pos, 1 neg, 0 unmatched), 2 GT
+[130/154] video_2071: 39 tracks -> 1 cached (1 pos, 0 neg, 0 unmatched), 2 GT
+[131/154] video_2087: 24 tracks -> 1 cached (1 pos, 0 neg, 0 unmatched), 2 GT
+[132/154] video_2103: 21 tracks, none labelled
+[133/154] video_2119: 21 tracks -> 3 cached (1 pos, 2 neg, 0 unmatched), 4 GT
+[134/154] video_2135: 18 tracks -> 2 cached (2 pos, 0 neg, 0 unmatched), 3 GT
+[135/154] video_2151: 18 tracks -> 1 cached (0 pos, 1 neg, 0 unmatched), 1 GT
+[136/154] video_2167: 5 tracks -> 1 cached (0 pos, 1 neg, 0 unmatched), 1 GT
+[137/154] video_2183: 18 tracks -> 2 cached (1 pos, 1 neg, 0 unmatched), 2 GT
+[138/154] video_2199: 48 tracks, none labelled
+[139/154] video_2215: 5 tracks -> 1 cached (0 pos, 1 neg, 0 unmatched), 3 GT
+[140/154] video_2231: 31 tracks -> 1 cached (1 pos, 0 neg, 0 unmatched), 5 GT
+[141/154] video_2247: 40 tracks -> 3 cached (2 pos, 1 neg, 0 unmatched), 4 GT
+[142/154] video_2263: 37 tracks -> 2 cached (1 pos, 1 neg, 0 unmatched), 2 GT
+[143/154] video_2279: 3 tracks, none labelled
+[144/154] video_2295: 19 tracks -> 2 cached (2 pos, 0 neg, 0 unmatched), 2 GT
+[145/154] video_2311: 9 tracks -> 1 cached (1 pos, 0 neg, 0 unmatched), 1 GT
+[146/154] video_2327: 37 tracks -> 2 cached (1 pos, 1 neg, 0 unmatched), 3 GT
+[147/154] video_2343: 25 tracks -> 1 cached (0 pos, 1 neg, 0 unmatched), 2 GT
+[148/154] video_2359: 39 tracks -> 1 cached (1 pos, 0 neg, 0 unmatched), 1 GT
+[149/154] video_2375: 26 tracks -> 1 cached (1 pos, 0 neg, 0 unmatched), 1 GT
+[150/154] video_2391: 18 tracks -> 3 cached (2 pos, 1 neg, 0 unmatched), 4 GT
+[151/154] video_2407: 38 tracks -> 4 cached (3 pos, 1 neg, 0 unmatched), 5 GT
+[152/154] video_2423: 34 tracks -> 3 cached (2 pos, 1 neg, 0 unmatched), 3 GT
+[153/154] video_2439: 30 tracks -> 1 cached (1 pos, 0 neg, 0 unmatched), 3 GT
+[154/154] video_2455: 40 tracks -> 2 cached (2 pos, 0 neg, 0 unmatched), 3 GT
+
+Done. 3806 tracks assembled, 259 cached (149 accepted, 110 rejected, 0 unmatched-as-negative)
+  dropped (no GT correspondence): 3547
+  class balance: 57.5% positive
+  -> /gscratch/scrubbed/rohanr12/track_cache/train
+[Tue Nov  3 22:28:52 PST 2026] shard 7 COMPLETE
+[Tue Nov  3 22:28:52 PST 2026] shard 7 done; 1379 cache file(s) now present overall

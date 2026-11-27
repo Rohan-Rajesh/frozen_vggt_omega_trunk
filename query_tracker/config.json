@@ -6,7 +6,12 @@
     "query_num_heads": 16,
     "num_queries": 8,
     "l2_depth": 4,
-    "classifier_hidden_dim": 256
+    "classifier_hidden_dim": 256,
+    "track_class_hidden_dim": 64,
+    "track_class_layers": 2,
+    "track_class_heads": 4,
+    "track_class_dropout": 0.1,
+    "track_class_max_frames": 64
   },
   "data": {
     "num_frames": 5,
@@ -21,9 +26,10 @@
   "criterion": {
     "loss_bbox_weight": 5.0,
     "loss_giou_weight": 2.0,
-    "loss_class_weight": 20.0,
+    "loss_objectness_weight": 30.0,
+    "loss_track_class_weight": 1.0,
     "class_eos_coef": 1.0,
-    "losses": ["boxes", "labels"]
+    "losses": ["boxes", "objectness"]
   },
   "optim": {
     "base_lr": 1e-4,
@@ -33,7 +39,7 @@
     "warmup_steps_non_backbone": 500,
     "warmup_steps_backbone": 1000,
     "poly_power": 0.9,
-    "grad_clip_max_norm": 0.1
+    "grad_clip_max_norm": 1.0
   },
   "train": {
     "train_root_path": "/gscratch/scrubbed/rohanr12/nymeria_blender/train",
@@ -44,7 +50,7 @@
     "max_iters": 60000,
     "finetune_iters": 15000,
     "log_every": 20,
-    "checkpoint_every": 10000,
+    "checkpoint_every": 5000,
     "eval_every": 1000,
     "device": "cuda"
   },

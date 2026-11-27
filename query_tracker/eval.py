@@ -79,7 +79,7 @@ def predictions_to_coco_results(
 
     Warns (does not raise) if a KEPT detection turns out to have ZERO area
     in EVERY frame -- this should be structurally impossible (a query only
-    clears keep_threshold via classifier_scores, which has no direct area
+    clears keep_threshold via objectness_scores, which has no direct area
     requirement, but a genuinely degenerate all-zero box every frame would
     indicate a real bug upstream), so seeing this warning fire is worth
     investigating rather than assuming it's benign the way the mask-era
@@ -286,7 +286,7 @@ def run_inference(
             # operates on one video, batch dim is always 1 here (see
             # QueryTracker's forward docstring on why B=1 in practice).
             postprocessed = postprocess_query_predictions(
-                outputs["box_logits"][0], outputs["class_logits"][0],
+                outputs["box_logits"][0],
                 keep_threshold=keep_threshold, category_id=category_id, nms_iou_threshold=nms_iou_threshold,
                 min_box_area=min_box_area,
             )

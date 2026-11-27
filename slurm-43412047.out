@@ -1,0 +1,3 @@
+ERROR: build_cache_array.sbatch not found next to this script:
+       expected /var/spool/slurmd/job43412047/build_cache_array.sbatch
+       Keep the two files in the same directory.

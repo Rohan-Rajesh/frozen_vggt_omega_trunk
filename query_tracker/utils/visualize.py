@@ -83,6 +83,7 @@ from scipy.optimize import linear_sum_assignment
 from query_tracker.config import CONFIG
 from query_tracker.matcher import box_cxcywh_to_xyxy, generalized_box_iou
 from query_tracker.postprocess import postprocess_query_predictions
+from query_tracker.track_class_head import subsample_frame_indices, track_features_from_boxes
 from query_tracker.query_tracker import QueryTracker, load_query_tracker_checkpoint
 from query_tracker.ytvis_dataloader import ABSENT_BOX_SENTINEL
 from vggt_omega.utils.load_fn import load_and_preprocess_images
@@ -255,6 +256,7 @@ def _run_windowed_inference(
     keep_threshold: float,
     nms_iou_threshold: float | None,
     min_box_area: float,
+    track_class_threshold: float | None,
     track_match_iou: float,
     query_slot_bonus: float,
     query_slot_min_iou: float,
@@ -273,21 +275,30 @@ def _run_windowed_inference(
     Returns:
         track_boxes: (T, num_tracks, 4) in [0,1]-normalized (cx, cy, w, h),
             with ABSENT_BOX_SENTINEL where a track was not observed.
-        track_scores: (num_tracks,), mean window classifier score (over
-            EVERY window the track appeared in, i.e. the same whole-track
-            aggregate --keep-threshold filters on below -- NOT per-frame).
-        track_frame_scores: (T, num_tracks) float, PER-FRAME classifier
-            score (that track's own query slot's class_logits.sigmoid() at
-            that specific frame, averaged across overlapping windows the
+        track_scores: (num_tracks,) float in [0,1] -- RECONSTRUCTABILITY,
+            one verdict per whole track from TrackClassHead (see
+            _score_tracks). This is the "should this object be exported /
+            reconstructed" decision, and is NOT an average of anything
+            per-frame: the head reads the track's entire box trajectory
+            bidirectionally and emits a single judgment, matching how the
+            annotation pipeline actually labels (see track_class_head.py's
+            module docstring).
+        track_frame_scores: (T, num_tracks) float, PER-FRAME OCCUPANCY
+            score (that track's own query slot's objectness_logit.sigmoid()
+            at that specific frame, averaged across overlapping windows the
             same way box coordinates are) -- 0.0 where the track is absent
             (matches track_boxes' ABSENT_BOX_SENTINEL frames; a caller
             filtering by frame-level confidence should gate on `track_boxes`
             presence first, since a genuinely-absent frame's score here is
-            not "low confidence," it's "never predicted"). Distinct from
-            track_scores: a track can clear the whole-track keep_threshold
-            on average while still having individual weak frames, which is
-            what this lets a caller (e.g. export_mvsam3d.py) filter out
-            without discarding the whole track.
+            not "low confidence," it's "never predicted").
+
+            NOTE these two answer DIFFERENT questions and are not
+            comparable: track_scores asks "is this worth reconstructing?"
+            (whole track, one answer), track_frame_scores asks "is the
+            object visible here?" (per frame). A track can be confidently
+            occupied on every frame and still score low on
+            reconstructability, which is exactly the distinction the old
+            per-frame classifier could not express.
     """
     num_frames = images.shape[0]
     if not 0 <= window_overlap < window_size:
@@ -310,11 +321,9 @@ def _run_windowed_inference(
         # Deliberately reset recurrent state at every window.
         outputs = model(window, patch_h, patch_w, initial_output_queries=None)
         window_box_logits = outputs["box_logits"][0]  # (T_window, Q, 5)
-        window_class_logits = outputs["class_logits"][0]  # (T_window, Q)
 
         local = postprocess_query_predictions(
             window_box_logits,
-            window_class_logits,
             keep_threshold=keep_threshold,
             nms_iou_threshold=nms_iou_threshold,
             min_box_area=min_box_area,
@@ -324,15 +333,14 @@ def _run_windowed_inference(
         local_query_indices = local["query_indices"].detach().cpu()
         frame_ids = list(range(start, start + window.shape[0]))
 
-        # Per-frame classifier score for each KEPT query, read directly from
-        # the raw (un-time-averaged) window_class_logits before
-        # postprocess_query_predictions' classifier_scores collapses time --
-        # see this function's docstring, track_frame_scores. Indexed by
-        # local_query_indices (postprocess_query_predictions' own query
-        # slot, not the local detection index) since that's what maps back
-        # into window_class_logits' Q axis.
+        # Per-frame OCCUPANCY score for each kept query, read from the raw
+        # (un-time-averaged) objectness_logit before objectness_scores
+        # collapses time -- see this function's docstring,
+        # track_frame_scores. Indexed by local_query_indices
+        # (postprocess_query_predictions' own query slot, not the local
+        # detection index) since that is what maps back into the Q axis.
         local_frame_scores = (
-            window_class_logits[:, local_query_indices].sigmoid().detach().cpu()
+            window_box_logits[:, local_query_indices, 4].sigmoid().detach().cpu()
         )  # (T_window, K)
 
         # Tracks with predictions on at least one shared frame are eligible
@@ -443,16 +451,105 @@ def _run_windowed_inference(
         )
 
     full_boxes = sentinel.to(images.device).repeat(num_frames, len(tracks), 1).clone()
-    scores = torch.empty((len(tracks),), dtype=torch.float32, device=images.device)
+    objectness = torch.empty((len(tracks),), dtype=torch.float32, device=images.device)
     full_frame_scores = torch.zeros((num_frames, len(tracks)), dtype=torch.float32, device=images.device)
     for track_idx, track in enumerate(tracks):
-        scores[track_idx] = track["score_sum"] / track["score_count"]
+        objectness[track_idx] = track["score_sum"] / track["score_count"]
         for frame_id, box_sum in track["box_sums"].items():
             full_boxes[frame_id, track_idx] = (box_sum / track["counts"][frame_id]).to(images.device)
             full_frame_scores[frame_id, track_idx] = (
                 track["frame_score_sums"][frame_id] / track["frame_score_counts"][frame_id]
             ).to(images.device)
+
+    scores = _score_tracks(model, full_boxes, full_frame_scores, sentinel)
+
+    # Reconstructability filtering is SEPARATE from the per-window objectness
+    # filtering above, and is deliberately opt-in (None = keep everything and
+    # report the score without acting on it).
+    #
+    # These two thresholds gate DIFFERENT quantities on DIFFERENT scales and
+    # must not share a value: keep_threshold gates objectness ("is something
+    # here?", a well-calibrated per-frame signal trained by loss_objectness),
+    # while this gates TrackClassHead's whole-track verdict ("is it worth
+    # reconstructing?"). An UNDERTRAINED TrackClassHead emits near-constant
+    # probabilities clustered around 0.5, so applying an objectness-appropriate
+    # threshold (e.g. 0.85) to it silently removes every detection -- which is
+    # a property of the head's training state, not of the detections. Leave
+    # this None until the head is actually trained (see train.py's PHASE 2 and
+    # the [diag] track_class rolling separation metric).
+    if track_class_threshold is not None:
+        keep = scores > track_class_threshold
+        full_boxes = full_boxes[:, keep]
+        scores = scores[keep]
+        full_frame_scores = full_frame_scores[:, keep]
+
     return full_boxes, scores, full_frame_scores
+
+
+@torch.no_grad()
+def _score_tracks(
+    model: QueryTracker,
+    full_boxes: torch.Tensor,
+    full_frame_scores: torch.Tensor,
+    sentinel: torch.Tensor,
+) -> torch.Tensor:
+    """Run TrackClassHead over fully-assembled tracks -> (num_tracks,)
+    reconstructability probabilities in [0,1].
+
+    This is the step that structurally could not happen inside the window
+    loop above: reconstructability is a property of a WHOLE track, and a
+    track only exists after every window has been matched and merged (see
+    this module's "WINDOWED INFERENCE" and track_class_head.py's module
+    docstring for why a per-frame verdict was the wrong formulation).
+
+    Tracks longer than the head's trained position-embedding span are
+    SUBSAMPLED (evenly spread across the whole track, not truncated to a
+    prefix) -- see subsample_frame_indices for why strided coverage rather
+    than a contiguous chunk.
+    """
+    num_frames, num_tracks = full_frame_scores.shape
+    if num_tracks == 0:
+        return torch.empty((0,), device=full_boxes.device)
+
+    head = model.track_class_head
+    frame_idx = subsample_frame_indices(num_frames, head.max_frames)
+    idx = torch.as_tensor(frame_idx, dtype=torch.long, device=full_boxes.device)
+
+    boxes = full_boxes[idx]  # (t, num_tracks, 4) cxcywh, sentinel where absent
+    present = (boxes != sentinel.to(boxes)).any(dim=-1)  # (t, num_tracks)
+
+    # track_features_from_boxes wants RAW box_logits (it applies sigmoid
+    # itself, matching how box_head's unbounded output is consumed during
+    # training). full_boxes here is already sigmoid'd/averaged [0,1]
+    # coordinates, so invert that to keep the feature distribution
+    # identical to what the head saw at training time.
+    coords = boxes.clamp(1e-6, 1 - 1e-6)
+    coord_logits = torch.log(coords / (1 - coords))
+    objectness_logits = torch.logit(full_frame_scores[idx].clamp(1e-6, 1 - 1e-6))
+    box_logits = torch.cat([coord_logits, objectness_logits.unsqueeze(-1)], dim=-1)
+
+    features = track_features_from_boxes(box_logits, present)
+
+    # If the head was trained on an appearance-augmented cache its input
+    # projection is wider than TRACK_FEATURE_DIM, and feeding geometry-only
+    # features would be a shape error. Appearance is NOT reconstructable
+    # here -- _run_windowed_inference averages boxes across overlapping
+    # windows and keeps no query embeddings -- so this fails loudly rather
+    # than silently zero-padding, which would feed the head a constant
+    # where it expects appearance and quietly degrade its output.
+    expected = head.input_proj.in_features
+    if features.shape[-1] != expected:
+        raise RuntimeError(
+            f"TrackClassHead expects {expected} features/frame but windowed inference "
+            f"produces {features.shape[-1]}. This checkpoint's head was trained on an "
+            f"cache built with EXTRA features (--with-appearance and/or "
+            f"--with-depth-conf, see track_class_head.py). This inference path cannot "
+            f"reproduce them: it keeps no per-frame query embeddings and never runs "
+            f"DenseHead. Score such tracks through build_track_cache.py with the SAME "
+            f"flags plus train_track_class.py, or retrain the head on a geometry-only "
+            f"cache to use this path."
+        )
+    return head(features).sigmoid()
 
 
 def _smooth_track_boxes(track_boxes: torch.Tensor, current_frame_weight: float) -> torch.Tensor:
@@ -560,7 +657,15 @@ def main():
              "instead of flashing by; motion smoothness is bounded by the source frame count, "
              "not fps, since no frame interpolation is done).",
     )
-    parser.add_argument("--keep-threshold", type=float, default=CONFIG.eval.keep_threshold)
+    parser.add_argument("--keep-threshold", type=float, default=CONFIG.eval.keep_threshold,
+        help="Threshold on per-window OBJECTNESS (\"is something here?\") -- what selects "
+             "candidate detections inside each window. This is the knob that behaves the way "
+             "--keep-threshold did before the two-phase redesign.")
+    parser.add_argument("--track-class-threshold", type=float, default=None,
+        help="Threshold on per-track RECONSTRUCTABILITY (TrackClassHead's whole-track verdict). "
+             "Default None = do not filter, just report the score. Only useful once "
+             "TrackClassHead is actually trained -- an undertrained head emits near-constant "
+             "probabilities around 0.5, so any aggressive value here removes everything.")
     parser.add_argument(
         "--nms-iou-threshold", type=float, default=CONFIG.eval.nms_iou_threshold,
         help="Same as eval.py's flag of the same name -- pass a negative value to disable NMS.",
@@ -662,6 +767,7 @@ def main():
             window_size=args.window_size,
             window_overlap=args.window_overlap,
             keep_threshold=args.keep_threshold,
+            track_class_threshold=args.track_class_threshold,
             nms_iou_threshold=nms_iou_threshold,
             min_box_area=args.min_box_area,
             track_match_iou=args.track_match_iou,
